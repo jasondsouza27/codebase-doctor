@@ -350,3 +350,34 @@ def test_polyglot_graph_relative_path_resolution_and_dotdot():
     res = graph._resolve_target("data", source="frontend/src/pages/Dashboard.tsx", edge_type=EdgeType.CALLS)
     assert res == "data"
 
+
+def test_polyglot_parsers_package_exports_and_fallback_body_slices(monkeypatch):
+    from codebase_doctor import parsers
+    import codebase_doctor.parser as legacy_parser
+
+    assert parsers.CodeParser is legacy_parser.CodeParser
+    assert parsers._TreeSitterJSVisitor is legacy_parser._TreeSitterJSVisitor
+    assert parsers._TreeSitterCppVisitor is legacy_parser._TreeSitterCppVisitor
+    assert parsers._TreeSitterGoVisitor is legacy_parser._TreeSitterGoVisitor
+    assert parsers._mask_text is legacy_parser._mask_text
+
+    go_code = """package worker
+
+func ProcessBatch(items []string) int {
+    count := 0
+    for _, item := range items {
+        if item != "" {
+            count++
+        }
+    }
+    return count
+}
+"""
+    monkeypatch.setattr(legacy_parser, "_HAS_TREE_SITTER", False)
+    parser = parsers.CodeParser(repo_root=Path("."))
+    symbols, _ = parser.parse_file(Path("pkg/worker.go"), source_code=go_code)
+    by_name = {s.name: s for s in symbols}
+    assert "return count" in by_name["ProcessBatch"].source_code
+    assert by_name["ProcessBatch"].file_path == "pkg/worker.go"
+
+

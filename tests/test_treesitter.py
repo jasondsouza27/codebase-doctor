@@ -235,3 +235,57 @@ def test_parser_end_to_end_uses_treesitter_or_fallback(monkeypatch):
     fb_names = {s.name for s in fallback_symbols}
     assert "S" in fb_names
     assert "Foo" in fb_names
+
+
+def test_treesitter_stores_full_function_body_and_leading_docstring():
+    long_lines = "\n".join(f"    const step_{i} = {i};" for i in range(160))
+    js_code = f"""
+/**
+ * Computes discounted order total.
+ */
+export function computeDiscount(price, rate) {{
+    const discount = price * rate;
+    return price - discount;
+}}
+
+// Long arrow helper
+export const hugeArrow = (x) => {{
+{long_lines}
+    return x;
+}};
+"""
+    js_syms, _ = _TreeSitterJSVisitor("billing", "src/billing.js", js_code).parse()
+    js_by_name = {s.name: s for s in js_syms}
+    assert "return price - discount;" in js_by_name["computeDiscount"].source_code
+    assert js_by_name["computeDiscount"].docstring == "Computes discounted order total."
+    assert len(js_by_name["hugeArrow"].source_code) <= 2500
+    assert js_by_name["hugeArrow"].docstring == "Long arrow helper"
+
+    cpp_code = """
+/// Reads raw telemetry frame
+/// and validates checksum.
+int readFrame(int channel) {
+    int raw = channel * 2;
+    return raw + 1;
+}
+"""
+    cpp_syms, _ = _TreeSitterCppVisitor("telemetry", "src/telemetry.cpp", cpp_code).parse()
+    cpp_by_name = {s.name: s for s in cpp_syms}
+    assert "return raw + 1;" in cpp_by_name["readFrame"].source_code
+    assert "Reads raw telemetry frame" in (cpp_by_name["readFrame"].docstring or "")
+    assert "and validates checksum." in (cpp_by_name["readFrame"].docstring or "")
+
+    go_code = """
+package server
+
+// StartServer listens on the configured port.
+func (c *Config) StartServer(host string) error {
+    addr := host + ":8080"
+    return listen(addr)
+}
+"""
+    go_syms, _ = _TreeSitterGoVisitor("server", "cmd/server.go", go_code).parse()
+    go_by_name = {s.name: s for s in go_syms}
+    assert "return listen(addr)" in go_by_name["StartServer"].source_code
+    assert go_by_name["StartServer"].docstring == "StartServer listens on the configured port."
+
