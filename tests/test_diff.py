@@ -200,6 +200,10 @@ def test_invalid_base_ref_handling(tmp_path):
     assert res.exit_code == 0
     assert "not found or invalid" in res.output or "non_existent_branch_xyz" in res.output
 
+    with pytest.raises(ValueError) as stats_exc:
+        mgr.get_diff_stats(base_ref="non_existent_branch_xyz")
+    assert "non_existent_branch_xyz" in str(stats_exc.value)
+
 
 def test_doctor_analyze_diff_changed_files_override():
     doctor = CodebaseDoctor(repo_path="demo_repo")

@@ -36,12 +36,12 @@ def test_doctor_full_workflow():
     assert ("invoice_service.py", "payment_service.py") in doctor.graph.file_level_graph.edges
 
 
-def test_repo_manager_github_url_detection(monkeypatch):
+def test_repo_manager_github_url_detection(monkeypatch, tmp_path):
     """Verify RepoManager automatically detects remote Git URLs and clones them."""
     from unittest.mock import MagicMock
-    from pathlib import Path
     from codebase_doctor.repo_manager import RepoManager
 
+    monkeypatch.setenv("CODEBASE_DOCTOR_CACHE_DIR", str(tmp_path))
     mock_run = MagicMock(return_value=MagicMock(returncode=0))
     monkeypatch.setattr("subprocess.run", mock_run)
 
