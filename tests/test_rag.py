@@ -426,3 +426,78 @@ def test_http_providers_raise_structured_errors_and_ollama_uses_chat(monkeypatch
     assert captured["url"] == "http://127.0.0.1:11434/api/chat"
     assert captured["json"]["messages"][0] == {"role": "system", "content": "System note"}
     assert captured["json"]["messages"][-1] == {"role": "user", "content": "Explain main"}
+
+
+def test_rag_no_cross_directory_risk_misattribution_on_same_basename(tmp_path):
+    """Basename fallback must not misattribute risks across distinct directories."""
+    (tmp_path / "v1").mkdir()
+    (tmp_path / "v2").mkdir()
+    (tmp_path / "v1" / "routes.py").write_text(
+        "def handle_v1(expr: str):\n"
+        "    return eval(expr)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "v2" / "routes.py").write_text(
+        "def handle_v2(name: str) -> str:\n"
+        "    \"\"\"Clean v2 handler.\"\"\"\n"
+        "    return f'hello:{name}'\n",
+        encoding="utf-8",
+    )
+
+    # Simulate JS/TS or Python RiskAnalyzer finding on v1/routes.py while v2/routes.py is clean
+    from codebase_doctor.models import RiskCategory, RiskItem, RiskSeverity
+
+    mgr, graph, risks_by_file = _index_repo(tmp_path)
+    risks_by_file["v1/routes.py"] = [
+        RiskItem(
+            category=RiskCategory.SECURITY,
+            severity=RiskSeverity.CRITICAL,
+            title="Arbitrary Code Execution (eval)",
+            description="Dynamic evaluation in v1 routes.",
+            file_path="v1/routes.py",
+            line_number=2,
+        )
+    ]
+
+    rag = GraphRAG(graph, llm=OfflineDoctorEngine(), repo_manager=mgr, risks_by_file=risks_by_file)
+
+    assert len(rag._get_risks_for_file("v1/routes.py")) == 1
+    assert rag._get_risks_for_file("v2/routes.py") == []
+    assert rag._get_risks_for_file("routes.py") == []
+
+    res_targeted = rag.answer_query("How does handle_v2 work?")
+    assert "Static Risks in v2/routes.py" not in res_targeted["context_block"]
+    assert "Arbitrary Code Execution" not in res_targeted["answer"]
+
+    res_v2_risks = rag.answer_query("What are the risks in v2/routes.py?")
+    assert res_v2_risks["retrieved_files"] == ["v2/routes.py"]
+    assert "Arbitrary Code Execution" not in res_v2_risks["context_block"]
+    assert "Arbitrary Code Execution" not in res_v2_risks["answer"]
+
+
+def test_rag_file_targeted_risk_query_excludes_unrelated_repo_risks(tmp_path):
+    """File-targeted risk queries must not pull repo-wide risks that displace target findings."""
+    (tmp_path / "auth.py").write_text(
+        "def parse_claims(claims=[]):\n"
+        "    \"\"\"Parses user claims.\"\"\"\n"
+        "    return list(claims)\n",
+        encoding="utf-8",
+    )
+    noisy_lines = ["import os\n", "def unsafe_batch(cmd: str):\n"]
+    for idx in range(13):
+        noisy_lines.append(f"    os.system(f'echo {{cmd}}_{idx}')\n")
+    (tmp_path / "noisy.py").write_text("".join(noisy_lines), encoding="utf-8")
+
+    mgr, graph, risks_by_file = _index_repo(tmp_path)
+    rag = GraphRAG(graph, llm=OfflineDoctorEngine(), repo_manager=mgr, risks_by_file=risks_by_file)
+
+    targeted_res = rag.answer_query("What are the risks in auth.py?")
+    assert targeted_res["retrieved_files"] == ["auth.py"]
+    assert "Mutable Default Argument" in targeted_res["context_block"]
+    assert "Mutable Default Argument" in targeted_res["answer"]
+    assert "noisy.py" not in targeted_res["answer"]
+    assert "Command Injection" not in targeted_res["context_block"]
+
+    repo_wide_res = rag.answer_query("What are the highest risks in this repository?")
+    assert "Command Injection" in repo_wide_res["context_block"]
+    assert "Command Injection" in repo_wide_res["answer"]

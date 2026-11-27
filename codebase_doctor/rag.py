@@ -55,16 +55,18 @@ class GraphRAG:
     """Answers architectural and code queries by fusing repo metadata, AST symbols, and graph topology."""
 
     STOPWORDS: Set[str] = {
-        "a", "an", "and", "about", "any", "are", "as", "at", "be", "break", "breaks", "broken",
+        "a", "an", "and", "about", "all", "any", "are", "as", "at", "be", "break", "breaks", "broken",
         "bug", "bugs", "by", "can", "change", "changes", "changing", "class", "code", "codebase",
-        "could", "depend", "depends", "do", "does", "else", "explain", "file", "files", "flow",
-        "for", "from", "function", "functions", "happens", "have", "how", "i", "if", "impact",
-        "impacted", "in", "into", "is", "it", "its", "main", "me", "method", "methods", "modifies",
-        "modify", "modifying", "module", "modules", "my", "of", "on", "or", "our", "overview",
-        "project", "repo", "repository", "risk", "risks", "security", "service", "show",
-        "structure", "structured", "summarize", "summary", "tell", "that", "the", "this", "to",
-        "used", "using", "vulnerabilities", "vulnerability", "we", "what", "when", "where",
-        "which", "who", "why", "with", "work", "working", "works", "would",
+        "could", "critical", "depend", "depends", "do", "does", "else", "entire", "explain", "file",
+        "files", "flow", "for", "from", "function", "functions", "general", "happens", "have", "high",
+        "highest", "how", "i", "if", "impact", "impacted", "in", "into", "is", "it", "its", "known",
+        "low", "main", "major", "me", "medium", "method", "methods", "minor", "modifies", "modify",
+        "modifying", "module", "modules", "my", "of", "on", "or", "our", "overall", "overview",
+        "potential", "project", "repo", "repository", "risk", "risks", "security", "service",
+        "severe", "severity", "show", "structure", "structured", "summarize", "summary", "tell",
+        "that", "the", "this", "to", "top", "used", "using", "vulnerabilities", "vulnerability",
+        "we", "what", "when", "where", "which", "who", "whole", "why", "with", "work", "working",
+        "works", "would",
     }
 
     def __init__(
@@ -264,16 +266,32 @@ class GraphRAG:
         norm_path = self._normalize_path(file_path)
         if norm_path in self.risks_by_file:
             return self.risks_by_file[norm_path]
-        target_name = posixpath.basename(norm_path)
-        for key, items in self.risks_by_file.items():
-            if posixpath.basename(key) == target_name:
-                return items
-        return []
+        # Never cross distinct directory prefixes via basename fallback
+        if "/" in norm_path:
+            return []
+
+        target_name = norm_path
+        matching_risk_keys = [
+            key for key in self.risks_by_file if posixpath.basename(key) == target_name
+        ]
+        if len(matching_risk_keys) != 1:
+            return []
+
+        matching_graph_files = [
+            f
+            for f in self.graph.symbols_by_file
+            if posixpath.basename(self._normalize_path(f)) == target_name
+        ]
+        if len(matching_graph_files) > 1:
+            return []
+
+        return self.risks_by_file[matching_risk_keys[0]]
 
     def _collect_risks_for_context(
         self,
         retrieved_files: List[str],
         intent: str,
+        is_targeted: bool = True,
     ) -> List[RiskItem]:
         """Collects relevant static risks from cache, or computes on retrieved files if cache wasn't supplied."""
         collected: List[RiskItem] = []
@@ -290,10 +308,10 @@ class GraphRAG:
             _append_items(self._get_risks_for_file(fpath))
 
         if intent == "risk":
-            if self.risks_by_file:
+            if not is_targeted and self.risks_by_file:
                 for items in self.risks_by_file.values():
                     _append_items(items)
-            elif not self._has_explicit_risk_cache:
+            elif not self._has_explicit_risk_cache and not self.risks_by_file:
                 analyzer = RiskAnalyzer()
                 for fpath in retrieved_files[:6]:
                     code = None
@@ -420,9 +438,23 @@ class GraphRAG:
 
         query_lower = (query or "").lower()
         query_filenames = [m.group(1).replace("\\", "/").lower() for m in _FILENAME_RE.finditer(query or "")]
-        query_file_stems = [posixpath.basename(fn).rsplit(".", 1)[0] for fn in query_filenames]
-        query_tokens = self._extract_query_tokens(query)
-        raw_query_words = {tok for tok in self._tokenize_identifier(query)}
+        bare_file_stems = [
+            posixpath.basename(fn).rsplit(".", 1)[0]
+            for fn in query_filenames
+            if "/" not in fn
+        ]
+        # Strip explicit directory-qualified filenames and file suffixes so ".py" or "v2/routes.py"
+        # doesn't match unrelated files via extension or shared basename tokens
+        token_source = query or ""
+        for fn in query_filenames:
+            if "/" in fn:
+                token_source = re.sub(re.escape(fn), " ", token_source, flags=re.IGNORECASE)
+            else:
+                suffix = Path(fn).suffix
+                if suffix:
+                    token_source = re.sub(re.escape(suffix) + r"\b", "", token_source, flags=re.IGNORECASE)
+        query_tokens = self._extract_query_tokens(token_source)
+        raw_query_words = {tok for tok in self._tokenize_identifier(token_source)}
         wants_config = _query_requests_config(query_lower, query_filenames)
         wants_tests = "test" in raw_query_words or "tests" in raw_query_words
 
@@ -440,15 +472,20 @@ class GraphRAG:
             sym_qual_lower = sym.qualified_name.lower()
             sym_file_lower = self._normalize_path(sym.file_path).lower()
             sym_base_lower = posixpath.basename(sym_file_lower)
+            sym_file_stem_path = sym_file_lower.rsplit(".", 1)[0] if "." in sym_base_lower else sym_file_lower
 
-            # 1. Explicit filename / path match
+            # 1. Explicit filename / path match (preserve directory specificity when "/" is given)
             for fn in query_filenames:
-                if sym_file_lower == fn or sym_file_lower.endswith(f"/{fn}") or sym_base_lower == posixpath.basename(fn):
-                    lexical_score += 40.0
-                elif fn in sym_file_lower:
-                    lexical_score += 25.0
+                if "/" in fn:
+                    if sym_file_lower == fn or sym_file_lower.endswith(f"/{fn}"):
+                        lexical_score += 40.0
+                else:
+                    if sym_file_lower == fn or sym_base_lower == fn:
+                        lexical_score += 40.0
+                    elif fn in sym_file_lower:
+                        lexical_score += 25.0
 
-            for stem in query_file_stems:
+            for stem in bare_file_stems:
                 if stem and (stem == sym_name_lower or stem in sym_qual_lower.split(".")):
                     lexical_score += 20.0
 
@@ -466,7 +503,7 @@ class GraphRAG:
             # 4. camelCase / PascalCase / snake_case token matching
             name_tokens = set(self._tokenize_identifier(sym.name))
             qual_tokens = set(self._tokenize_identifier(sym.qualified_name))
-            path_tokens = set(self._tokenize_identifier(sym_file_lower))
+            path_tokens = set(self._tokenize_identifier(sym_file_stem_path))
             doc_tokens = set(self._tokenize_identifier(sym.docstring or ""))
             src_tokens = set(self._tokenize_identifier((sym.source_code or "")[:2000]))
 
@@ -535,6 +572,9 @@ class GraphRAG:
 
         scored.sort(key=lambda item: item[1], reverse=True)
         top_score = scored[0][1]
+        if top_score >= 30.0:
+            min_threshold = top_score * 0.45
+            scored = [item for item in scored if item[1] >= min_threshold]
         max_per_file = 4 if len(query_filenames) == 1 else 2
         selected = self._apply_diversity_cap(
             [sym for sym, _ in scored],
@@ -639,6 +679,7 @@ class GraphRAG:
                 )
                 if aug_score > top_score:
                     matched_symbols = aug_symbols
+                    top_score = aug_score
 
         # 2. Build repository overview + symbol snippets + risk context
         repo_overview = self._build_repo_context()
@@ -655,7 +696,12 @@ class GraphRAG:
                 retrieved_files.append(norm_file)
             symbol_snippets.append(self._build_symbol_snippet(sym))
 
-        risks = self._collect_risks_for_context(retrieved_files, intent=intent)
+        has_explicit_filenames = bool(_FILENAME_RE.search(question or ""))
+        asks_repo_wide = bool(
+            re.search(r"\b(?:this|the|entire|whole)\s+(?:repo|repository|project|codebase)\b", (question or "").lower())
+        )
+        is_targeted_risk = (top_score > 0.0) and not (intent == "risk" and not has_explicit_filenames and asks_repo_wide)
+        risks = self._collect_risks_for_context(retrieved_files, intent=intent, is_targeted=is_targeted_risk)
         risk_section = ""
         if risks:
             risk_lines = [
