@@ -96,6 +96,50 @@ def test_code_graph_remove_file():
     assert graph.file_level_graph.has_node("service_b.py")
 
 
+def test_code_graph_prunes_orphan_external_and_deleted_nodes():
+    graph = CodeGraph()
+
+    sym_a = Symbol(
+        name="func_a",
+        qualified_name="a.func_a",
+        symbol_type=SymbolType.FUNCTION,
+        file_path="a.py",
+        line_start=1,
+        line_end=5,
+    )
+    sym_b = Symbol(
+        name="func_b",
+        qualified_name="b.func_b",
+        symbol_type=SymbolType.FUNCTION,
+        file_path="b.py",
+        line_start=1,
+        line_end=5,
+    )
+    graph.add_symbol(sym_a)
+    graph.add_symbol(sym_b)
+
+    edge_ab = DependencyEdge(source="a.func_a", target="b.func_b", edge_type=EdgeType.CALLS, line_number=2)
+    edge_b_ext = DependencyEdge(source="b.func_b", target="orphan_external_fn", edge_type=EdgeType.CALLS, line_number=3)
+    graph.add_edge(edge_ab)
+    graph.add_edge(edge_b_ext)
+
+    assert graph.graph.has_node("orphan_external_fn")
+
+    # Remove b.py, clear edges and re-link only remaining active edges (without b.py)
+    graph.remove_file("b.py")
+    graph.graph.clear_edges()
+    # Re-linking remaining edges (e.g., a.func_a -> another_external) leaves orphan_external_fn at degree 0
+    graph.add_edge(DependencyEdge(source="a.func_a", target="active_external_fn", edge_type=EdgeType.CALLS, line_number=4))
+    graph.prune_orphan_nodes()
+
+    assert "b.func_b" not in graph.graph.nodes
+    assert "b.py" not in graph.graph.nodes
+    assert "orphan_external_fn" not in graph.graph.nodes
+    assert "a.func_a" in graph.graph.nodes
+    assert "active_external_fn" in graph.graph.nodes
+
+
+
 def test_doctor_incremental_workflow(tmp_path):
     # Setup isolated test repository
     file_main = tmp_path / "main.py"

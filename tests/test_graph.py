@@ -86,3 +86,97 @@ def test_graph_forward_reference_resolution():
     # Rebuild file level graph
     graph.rebuild_file_level_graph()
     assert ("caller.py", "callee.py") in graph.file_level_graph.edges
+
+
+def test_graph_disambiguates_same_basename_files():
+    """Exact path matches must win over basename fallback; bare basenames still match."""
+    graph = CodeGraph()
+
+    sym_a = Symbol(
+        name="foo",
+        qualified_name="a.utils.foo",
+        symbol_type=SymbolType.FUNCTION,
+        file_path="a/utils.py",
+        line_start=1,
+        line_end=5,
+    )
+    sym_b = Symbol(
+        name="bar",
+        qualified_name="b.utils.bar",
+        symbol_type=SymbolType.FUNCTION,
+        file_path="b/utils.py",
+        line_start=1,
+        line_end=5,
+    )
+    graph.add_symbol(sym_a)
+    graph.add_symbol(sym_b)
+
+    a_syms = graph.get_symbols_for_file("a/utils.py")
+    assert [s.qualified_name for s in a_syms] == ["a.utils.foo"]
+
+    b_syms = graph.get_symbols_for_file("b/utils.py")
+    assert [s.qualified_name for s in b_syms] == ["b.utils.bar"]
+
+    # Bare basename falls back to matching files with that basename
+    fallback_syms = graph.get_symbols_for_file("utils.py")
+    assert {s.qualified_name for s in fallback_syms} == {"a.utils.foo", "b.utils.bar"}
+
+
+def test_graph_excludes_defines_from_upstream_callers_and_filters_pagerank():
+    """DEFINES edges are skipped for caller traversal by default, and PageRank rankings exclude external refs."""
+    graph = CodeGraph()
+
+    mod_sym = Symbol(
+        name="mod",
+        qualified_name="mod",
+        symbol_type=SymbolType.MODULE,
+        file_path="mod.py",
+        line_start=1,
+        line_end=20,
+    )
+    fn_sym = Symbol(
+        name="fn",
+        qualified_name="mod.fn",
+        symbol_type=SymbolType.FUNCTION,
+        file_path="mod.py",
+        line_start=3,
+        line_end=10,
+    )
+    caller_sym = Symbol(
+        name="caller",
+        qualified_name="other.caller",
+        symbol_type=SymbolType.FUNCTION,
+        file_path="other.py",
+        line_start=1,
+        line_end=6,
+    )
+    for sym in (mod_sym, fn_sym, caller_sym):
+        graph.add_symbol(sym)
+
+    graph.add_edge(DependencyEdge(source="mod", target="mod.fn", edge_type=EdgeType.DEFINES))
+    graph.add_edge(DependencyEdge(source="other.caller", target="mod.fn", edge_type=EdgeType.CALLS))
+    graph.add_edge(DependencyEdge(source="mod.fn", target="print", edge_type=EdgeType.CALLS))
+
+    # Default excludes DEFINES so parent module 'mod' is not returned as a caller
+    upstream = graph.get_upstream_dependents("mod.fn")
+    upstream_names = [u[0] for u in upstream]
+    assert "other.caller" in upstream_names
+    assert "mod" not in upstream_names
+
+    # Explicit empty exclusion includes DEFINES edges as well
+    upstream_all = graph.get_upstream_dependents("mod.fn", exclude_edge_types=set())
+    upstream_all_names = [u[0] for u in upstream_all]
+    assert "other.caller" in upstream_all_names
+    assert "mod" in upstream_all_names
+
+    # PageRank top symbols must only include defined internal symbols (never 'print')
+    top = graph.get_top_symbols(limit=10)
+    top_names = [sym.qualified_name for sym, _ in top]
+    assert "print" not in top_names
+    assert "mod.fn" in top_names
+
+    # Stats separate defined symbols from unresolved external references
+    stats = graph.get_stats()
+    assert stats["total_nodes"] == 3
+    assert stats["total_external_refs"] == 1
+
