@@ -8,12 +8,17 @@ import re
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
+from codebase_doctor.formatting import (
+    collect_prominent_components,
+    component_name_from_file,
+    format_dependency_tree,
+    normalize_component_name,
+)
 from codebase_doctor.graph import CodeGraph
 from codebase_doctor.models import (
     ChangesetImpactReport,
     ImpactNode,
     ImpactReport,
-    RiskCategory,
     RiskItem,
     RiskSeverity,
     Symbol,
@@ -22,12 +27,64 @@ from codebase_doctor.models import (
 from codebase_doctor.risk_analyzer import RiskAnalyzer
 
 
+_SEVERITY_ORDER: Dict[RiskSeverity, int] = {
+    RiskSeverity.CRITICAL: 0,
+    RiskSeverity.HIGH: 1,
+    RiskSeverity.MEDIUM: 2,
+    RiskSeverity.LOW: 3,
+}
+
+
+def _slugify(text: str) -> str:
+    """Converts CamelCase or arbitrary text into a clean lowercase snake_case identifier fragment."""
+    snake = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", text)
+    cleaned = re.sub(r"[^a-zA-Z0-9]+", "_", snake).strip("_").lower()
+    cleaned = re.sub(r"_+", "_", cleaned)
+    if not cleaned:
+        return "target"
+    if cleaned[0].isdigit():
+        return f"item_{cleaned}"
+    return cleaned
+
+
 class ImpactAnalyzer:
     """Analyzes the blast radius and architectural impact of modifying code."""
 
-    def __init__(self, graph: CodeGraph, risk_analyzer: Optional[RiskAnalyzer] = None):
+    def __init__(
+        self,
+        graph: CodeGraph,
+        risk_analyzer: Optional[RiskAnalyzer] = None,
+        repo_root: Optional[Path] = None,
+    ):
         self.graph = graph
         self.risk_analyzer = risk_analyzer or RiskAnalyzer()
+        self.repo_root = Path(repo_root).resolve() if repo_root is not None else None
+
+    def _read_repo_file(self, file_path: str) -> str:
+        """Reads a file relative to repo_root (if set) or as-is, with UTF-8/latin-1 fallback."""
+        candidates: List[Path] = []
+        raw_path = Path(file_path)
+        if self.repo_root is not None and not raw_path.is_absolute():
+            candidates.append(self.repo_root / raw_path)
+        candidates.append(raw_path)
+
+        # Also check symbol's recorded file_path in case caller passed a basename
+        syms = self.graph.get_symbols_for_file(file_path)
+        if syms:
+            sym_path = Path(syms[0].file_path)
+            if self.repo_root is not None and not sym_path.is_absolute():
+                candidates.append(self.repo_root / sym_path)
+            candidates.append(sym_path)
+
+        for cand in candidates:
+            if cand.exists() and cand.is_file():
+                try:
+                    return cand.read_text(encoding="utf-8")
+                except UnicodeDecodeError:
+                    return cand.read_text(encoding="latin-1", errors="replace")
+                except Exception:
+                    return ""
+        return ""
 
     def analyze_change(
         self,
@@ -51,7 +108,7 @@ class ImpactAnalyzer:
         if is_file:
             target_symbols = self.graph.get_symbols_for_file(norm_target)
             stem = Path(norm_target).stem
-            stem_camel = "".join(p.capitalize() for p in stem.split("_"))
+            stem_camel = component_name_from_file(norm_target)
             classes = [
                 s for s in target_symbols
                 if s.symbol_type in (SymbolType.CLASS, SymbolType.STRUCT, SymbolType.INTERFACE)
@@ -83,7 +140,6 @@ class ImpactAnalyzer:
         target_qual_names.add(norm_target)
         target_qual_names.add(target_name)
 
-        # Collect dependents from file-level graph or symbol-level graph
         search_targets = [s.qualified_name for s in target_symbols] if target_symbols else [norm_target]
 
         for s_target in search_targets:
@@ -96,7 +152,6 @@ class ImpactAnalyzer:
                 if dep_file == norm_target or Path(dep_file).name == Path(norm_target).name:
                     continue
 
-                # Separate test files from production components
                 is_test_dep = (
                     "test" in dep_file.lower()
                     or (dep_sym and dep_sym.symbol_type == SymbolType.TEST)
@@ -112,7 +167,6 @@ class ImpactAnalyzer:
 
                 affected_files.add(dep_file)
 
-                # Avoid duplicates, keep minimum depth and map methods to their parent class
                 sym_type = dep_sym.symbol_type if dep_sym else SymbolType.MODULE
                 clean_sym_name = dep_sym.name if dep_sym else dep_name.split(".")[-1]
 
@@ -130,8 +184,7 @@ class ImpactAnalyzer:
                         clean_sym_name = file_classes[0].name
                         sym_type = file_classes[0].symbol_type
                     else:
-                        stem = Path(dep_file).stem
-                        clean_sym_name = "".join(p.capitalize() for p in stem.split("_")) if "_" in stem else dep_sym.name
+                        clean_sym_name = normalize_component_name(dep_sym.name)
 
                 if clean_sym_name.startswith("__"):
                     continue
@@ -147,7 +200,7 @@ class ImpactAnalyzer:
                         impact_reason=reason,
                     )
 
-        # If file-level dependents found
+        # File-level reverse dependents
         file_deps = self.graph._get_upstream_file_dependents(norm_target, max_depth=max_depth)
         for f_dep, depth, path in file_deps:
             if f_dep == norm_target or Path(f_dep).name == Path(norm_target).name:
@@ -167,8 +220,7 @@ class ImpactAnalyzer:
                 clean_name = file_classes[0].name
                 sym_type = file_classes[0].symbol_type
             else:
-                stem = Path(f_dep).stem
-                clean_name = "".join(part.capitalize() for part in stem.split("_"))
+                clean_name = component_name_from_file(f_dep)
                 sym_type = SymbolType.MODULE
 
             if clean_name not in affected_nodes_map and clean_name.lower() != target_name.lower():
@@ -181,8 +233,8 @@ class ImpactAnalyzer:
                     impact_reason=f"Directly or indirectly imports {path[-2] if len(path) > 1 else norm_target}",
                 )
 
-        # Clean and sort affected components: prioritize classes and unique service names
-        seen_stems: Set[str] = {target_name.lower()}
+        # Clean and sort affected components
+        seen_stems: Set[str] = {target_name.replace("_", "").lower()}
         clean_components: List[ImpactNode] = []
         for comp in sorted(affected_nodes_map.values(), key=lambda x: (x.depth, x.symbol_name)):
             norm_name = comp.symbol_name.replace("_", "").lower()
@@ -195,14 +247,17 @@ class ImpactAnalyzer:
 
         # 3. Calculate Blast Radius Score (0-100)
         pagerank = self.graph.compute_pagerank()
-        target_centrality = sum(pagerank.get(s.qualified_name, 0.01) for s in target_symbols) if target_symbols else 0.05
+        target_centrality = (
+            sum(pagerank.get(s.qualified_name, 0.01) for s in target_symbols)
+            if target_symbols
+            else 0.05
+        )
         total_nodes = max(self.graph.graph.number_of_nodes(), 1)
         total_files = max(self.graph.file_level_graph.number_of_nodes(), 1)
 
         node_ratio = len(affected_components) / total_nodes
         file_ratio = len(affected_files) / total_files
 
-        # Weighted blast radius formula
         raw_score = (
             (file_ratio * 40.0)
             + (node_ratio * 25.0)
@@ -211,74 +266,58 @@ class ImpactAnalyzer:
         )
         blast_radius_score = round(min(max(raw_score, 5.0), 98.0), 1)
 
-        # 4. Identify Risk Areas
+        # 4. Identify Risk Areas strictly from static analysis & graph structure
         detailed_risks: List[RiskItem] = []
-        risk_areas_set: Set[str] = set()
+        target_files_to_check: Set[str] = set(affected_files)
+        if is_file:
+            target_files_to_check.add(norm_target)
+        elif target_symbols:
+            for s in target_symbols:
+                target_files_to_check.add(s.file_path)
 
-        # Run static risk checks on target and affected files
-        files_to_check = set([norm_target] + list(affected_files))
-        for f in files_to_check:
+        for f in sorted(target_files_to_check):
             syms = self.graph.get_symbols_for_file(f)
-            code = source_code if (f == norm_target and source_code) else ""
+            is_target_file = f == norm_target or (not is_file and any(s.file_path == f for s in target_symbols))
+            code = source_code if (is_target_file and source_code) else ""
             if not code:
-                try:
-                    p = Path(f)
-                    if p.exists() and p.is_file():
-                        code = p.read_text(encoding="utf-8")
-                except Exception:
-                    pass
+                code = self._read_repo_file(f)
             if not code and syms:
                 code = "\n\n".join(s.source_code for s in syms if s.source_code)
             if code:
-                file_risks = self.risk_analyzer.analyze_file(f, code)
-                detailed_risks.extend(file_risks)
+                detailed_risks.extend(self.risk_analyzer.analyze_file(f, code))
 
-        # Extract high-level risk area themes
-        for r in detailed_risks:
-            if "currency" in r.title.lower() or "float" in r.title.lower():
-                risk_areas_set.add("Currency conversion")
-            elif "refund" in r.title.lower():
-                risk_areas_set.add("Refund calculation")
-            elif "status" in r.title.lower() or "sync" in r.title.lower():
-                risk_areas_set.add("Payment status synchronization")
-            elif "sql" in r.title.lower():
-                risk_areas_set.add("Database query injection")
-            elif "secret" in r.title.lower() or "token" in r.title.lower():
-                risk_areas_set.add("Authentication token exposure")
-            else:
-                risk_areas_set.add(r.title)
-
-        # Domain heuristic priority ordering
-        target_lower = norm_target.lower()
         ordered_risks: List[str] = []
+        for risk in sorted(detailed_risks, key=lambda r: (_SEVERITY_ORDER.get(r.severity, 99), r.title)):
+            if risk.title not in ordered_risks:
+                ordered_risks.append(risk.title)
 
-        if "payment" in target_lower:
-            priority = ["Currency conversion", "Refund calculation", "Payment status synchronization"]
-            for p in priority:
-                if p not in ordered_risks:
-                    ordered_risks.append(p)
-            for r in sorted(list(risk_areas_set)):
-                if r not in ordered_risks:
-                    ordered_risks.append(r)
-        elif "auth" in target_lower:
-            priority = ["Insecure Cryptographic Randomness", "Session token invalidation", "Privilege escalation", "Password hashing security"]
-            for p in priority:
-                if p not in ordered_risks:
-                    ordered_risks.append(p)
-            for r in sorted(list(risk_areas_set)):
-                if r not in ordered_risks:
-                    ordered_risks.append(r)
-        else:
-            ordered_risks = sorted(list(risk_areas_set))
-            if not ordered_risks:
-                ordered_risks = ["Interface contract regression", "State consistency"]
+        # Structural signals (high centrality, circular dependencies, cyclomatic complexity >= 10)
+        if target_symbols and self.graph.graph.number_of_nodes() >= 3:
+            top_names = {sym.qualified_name for sym, _ in self.graph.get_top_symbols(limit=3)}
+            has_high_centrality = (
+                len(affected_components) >= 2
+                and (target_centrality >= 0.08 or any(s.qualified_name in top_names for s in target_symbols))
+            )
+            if has_high_centrality:
+                ordered_risks.append("High architectural centrality (core dependency)")
 
-        # 5. Suggested Tests
+        cycles = self.graph.detect_circular_dependencies()
+        if cycles:
+            checked_names = {Path(f).name for f in target_files_to_check} | target_files_to_check
+            if any(any(node in checked_names or Path(node).name in checked_names for node in cycle) for cycle in cycles):
+                ordered_risks.append("Circular dependency cycle involving target module")
+
+        complex_syms = [s for s in target_symbols if s.complexity >= 10]
+        if complex_syms:
+            max_comp = max(s.complexity for s in complex_syms)
+            ordered_risks.append(f"High cyclomatic complexity (max {max_comp})")
+
+        # 5. Suggested Tests derived strictly from symbols, detected risks, and affected components
         suggested_tests = self._generate_suggested_test_names(
             target_name=target_name,
-            target_lower=target_lower,
+            target_symbols=target_symbols,
             affected_components=affected_components,
-            risk_areas=ordered_risks,
+            detailed_risks=detailed_risks,
         )
 
         symbols_list = [target_name] + [s.name for s in target_symbols if s.name != target_name]
@@ -297,105 +336,81 @@ class ImpactAnalyzer:
     def _generate_suggested_test_names(
         self,
         target_name: str,
-        target_lower: str,
+        target_symbols: List[Symbol],
         affected_components: List[ImpactNode],
-        risk_areas: List[str],
+        detailed_risks: List[RiskItem],
     ) -> List[str]:
-        """Generates domain-aware suggested test cases."""
-        tests = []
+        """Generates test names strictly from target symbols, detected risks, and affected components."""
+        tests: List[str] = []
+        target_slug = _slugify(target_name)
 
-        target_path_obj = Path(target_lower)
-        ext = target_path_obj.suffix.lower()
-        file_stem = target_path_obj.stem.lower()
-        clean_target_name = re.sub(r"[^a-zA-Z0-9_]", "_", target_name.lower())
+        def _add(name: str) -> None:
+            if name not in tests:
+                tests.append(name)
 
-        is_firmware_iot = ext in {".ino", ".cpp", ".c", ".h", ".hpp"} and (
-            ext == ".ino" or any(k in file_stem for k in ["serial", "bridge", "esp", "arduino", "firmware", "sensor", "hardware", "mcu"])
+        # 1. Target module/class and top symbols (skip MODULE/TEST symbols and private/dunder helpers)
+        non_module_syms = [
+            s for s in target_symbols
+            if s.symbol_type not in (SymbolType.MODULE, SymbolType.TEST)
+            and not s.name.startswith("__")
+        ]
+        target_is_class = any(
+            s.name == target_name
+            and s.symbol_type in (SymbolType.CLASS, SymbolType.STRUCT, SymbolType.INTERFACE, SymbolType.SCHEMA)
+            for s in non_module_syms
         )
-        is_frontend_js = ext in {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".vue", ".svelte"}
-        is_sql = ext == ".sql" or "schema" in file_stem
-        is_shell = ext in {".sh", ".bash", ".zsh", ".ps1"}
-        is_config = ext in {".json", ".yaml", ".yml", ".toml", ".ini", ".env"}
+        _add(f"test_{target_slug}_contract" if target_is_class else f"test_{target_slug}_integrity")
 
-        if is_firmware_iot:
-            tests.append("test_serial_bridge_handshake_timeout")
-            tests.append("test_baudrate_sync_recovery")
-            tests.append("test_sensor_buffer_overflow_prevention")
-            tests.append("test_telemetry_payload_format")
-        elif "payment" in file_stem or "payment" in target_name.lower():
-            tests.append("test_refund_after_partial_payment")
-            tests.append("test_currency_conversion")
-            tests.append("test_failed_payment_retry")
-            tests.append("test_payment_status_sync")
-        elif "auth" in file_stem or "auth" in target_name.lower():
-            tests.append("test_expired_token_rejection")
-            tests.append("test_role_permission_elevation_prevented")
-            tests.append("test_session_revocation_on_password_reset")
-        elif is_sql:
-            tests.append("test_database_schema_integrity")
-            tests.append("test_foreign_key_constraints")
-            tests.append("test_migration_rollback_safety")
-        elif is_frontend_js:
-            tests.append(f"test_{clean_target_name}_api_contract")
-            tests.append(f"test_{clean_target_name}_async_error_handling")
-            tests.append(f"test_{clean_target_name}_payload_validation")
-        elif is_shell:
-            tests.append(f"test_{clean_target_name}_execution_safety")
-            tests.append(f"test_{clean_target_name}_exit_code_handling")
-        elif is_config:
-            tests.append(f"test_{clean_target_name}_syntax_integrity")
-            tests.append(f"test_{clean_target_name}_required_keys")
-        else:
-            tests.append(f"test_{clean_target_name}_happy_path")
-            tests.append(f"test_{clean_target_name}_invalid_inputs")
+        for sym in non_module_syms[:3]:
+            sym_slug = _slugify(sym.name)
+            if sym_slug == target_slug:
+                continue
+            if sym.symbol_type in (SymbolType.CLASS, SymbolType.STRUCT, SymbolType.INTERFACE, SymbolType.SCHEMA):
+                _add(f"test_{sym_slug}_contract")
+            else:
+                _add(f"test_{sym_slug}_behavior")
 
-        # Add tests for affected downstream components
+        # 2. Detected static risks
+        for risk in sorted(detailed_risks, key=lambda r: (_SEVERITY_ORDER.get(r.severity, 99), r.title)):
+            subject = _slugify(risk.affected_symbol or Path(risk.file_path).stem or target_name)
+            risk_slug = _slugify(risk.title)
+            candidate = f"test_{subject}_{risk_slug}"
+            if len(candidate) > 64:
+                candidate = candidate[:64].rstrip("_")
+            _add(candidate)
+            if len(tests) >= 8:
+                break
+
+        # 3. Affected downstream components
         for comp in affected_components:
             name = comp.symbol_name
             if name.startswith("__") or "test" in name.lower():
                 continue
-            c_name = name.lower()
-            test_candidate = f"test_{c_name}_integration_with_{target_name.lower()}"
-            if c_name not in target_lower and test_candidate not in tests:
-                tests.append(test_candidate)
-            if len(tests) >= 6:
+            comp_slug = _slugify(name)
+            if comp_slug != target_slug:
+                _add(f"test_{comp_slug}_integration_with_{target_slug}")
+            if len(tests) >= 8:
                 break
 
-        return tests
+        # Ensure at least two grounded tests for the target
+        if len(tests) < 2:
+            _add(f"test_{target_slug}_edge_cases")
+
+        return tests[:8]
 
     def format_tree(self, report: ImpactReport) -> str:
         """Formats the affected components as a clean visual tree."""
         root_name = (
             report.target_symbols[0]
             if report.target_symbols
-            else Path(report.target_file).stem.capitalize()
+            else component_name_from_file(report.target_file)
         )
-        lines = [f"{root_name}"]
-
-        # Filter to prominent components
-        seen_names = set([root_name.lower()])
-        filtered = []
-        for c in report.affected_components:
-            name = c.symbol_name
-            if "_" in name and not any(ch.isupper() for ch in name):
-                name = "".join(part.capitalize() for part in name.split("_"))
-            if name.lower() not in seen_names and "test" not in name.lower() and not name.startswith("__"):
-                seen_names.add(name.lower())
-                filtered.append(name)
-
-        if not filtered:
-            for f in report.affected_files:
-                stem = Path(f).stem
-                cname = "".join(part.capitalize() for part in stem.split("_"))
-                if cname.lower() not in seen_names and "test" not in cname.lower() and not cname.startswith("__"):
-                    seen_names.add(cname.lower())
-                    filtered.append(cname)
-
-        total = len(filtered)
-        for i, name in enumerate(filtered):
-            prefix = " └── " if i == total - 1 else " ├── "
-            lines.append(f"{prefix}{name}")
-
+        items = collect_prominent_components(
+            affected_components=report.affected_components,
+            affected_files=report.affected_files,
+            excluded_names=[root_name],
+        )
+        lines = format_dependency_tree(root_name, items, show_depth=False)
         return "\n".join(lines)
 
     def analyze_changeset(
@@ -443,7 +458,7 @@ class ImpactAnalyzer:
                 affected_components=[],
                 affected_files=[],
                 blast_radius_score=5.0,
-                risk_areas=["Interface contract regression"],
+                risk_areas=[],
                 suggested_tests=["test_changeset_regression"],
                 base_ref=base_ref,
                 diff_stat=diff_stat,
@@ -466,7 +481,6 @@ class ImpactAnalyzer:
         for rep in per_file_reports.values():
             for comp in rep.affected_components:
                 norm_c = comp.symbol_name.replace("_", "").lower()
-                # Exclude if component is itself one of the modified targets
                 if (
                     norm_c in changed_symbol_set
                     or norm_c in changed_file_stems
@@ -481,7 +495,11 @@ class ImpactAnalyzer:
                     existing = components_by_name[norm_c]
                     if comp.depth < existing.depth:
                         components_by_name[norm_c] = comp
-                    elif comp.depth == existing.depth and any(ch.isupper() for ch in comp.symbol_name) and not any(ch.isupper() for ch in existing.symbol_name):
+                    elif (
+                        comp.depth == existing.depth
+                        and any(ch.isupper() for ch in comp.symbol_name)
+                        and not any(ch.isupper() for ch in existing.symbol_name)
+                    ):
                         components_by_name[norm_c] = comp
 
         affected_components = sorted(components_by_name.values(), key=lambda c: (c.depth, c.symbol_name))
@@ -512,33 +530,15 @@ class ImpactAnalyzer:
                     seen_risk_keys.add(key)
                     detailed_risks.append(r)
 
-        # 6. Combined prioritized risk areas
-        risk_areas_set: Set[str] = set()
+        # 6. Combined risk areas ordered by severity of detailed risks, then structural signals
+        combined_risks: List[str] = []
+        for r in sorted(detailed_risks, key=lambda item: (_SEVERITY_ORDER.get(item.severity, 99), item.title)):
+            if r.title not in combined_risks:
+                combined_risks.append(r.title)
         for rep in per_file_reports.values():
             for ra in rep.risk_areas:
-                risk_areas_set.add(ra)
-
-        # Priority sorting matching domain heuristics
-        priority_domains = [
-            "Currency conversion",
-            "Refund calculation",
-            "Payment status synchronization",
-            "Insecure Cryptographic Randomness",
-            "Session token invalidation",
-            "Privilege escalation",
-            "Database query injection",
-            "Concurrency race condition",
-            "Buffer overflow",
-            "Interface contract regression",
-            "State consistency",
-        ]
-        combined_risks: List[str] = []
-        for p in priority_domains:
-            if p in risk_areas_set and p not in combined_risks:
-                combined_risks.append(p)
-        for ra in sorted(list(risk_areas_set)):
-            if ra not in combined_risks:
-                combined_risks.append(ra)
+                if ra not in combined_risks:
+                    combined_risks.append(ra)
 
         # 7. Combined suggested tests
         combined_tests: List[str] = []
@@ -547,9 +547,8 @@ class ImpactAnalyzer:
                 if t not in combined_tests:
                     combined_tests.append(t)
 
-        # Add cross-component integration tests if multiple components impacted
         if len(norm_files) > 1 and len(affected_components) > 0:
-            target_stems = [Path(f).stem for f in norm_files[:2]]
+            target_stems = [_slugify(Path(f).stem) for f in norm_files[:2]]
             cross_test = f"test_changeset_{'_and_'.join(target_stems)}_integration"
             if cross_test not in combined_tests:
                 combined_tests.insert(0, cross_test)
@@ -589,35 +588,12 @@ class ImpactAnalyzer:
         if count > 3:
             files_summary += f", +{count - 3} more"
         root_name = f"Changeset ({count} file{'s' if count != 1 else ''}: {files_summary})"
-        lines = [root_name]
 
-        seen = set()
-        for f in report.changed_files:
-            seen.add(Path(f).stem.lower())
-        for s in report.target_symbols:
-            seen.add(s.lower())
-
-        prominent = []
-        for c in report.affected_components:
-            name = c.symbol_name
-            if "_" in name and not any(ch.isupper() for ch in name):
-                name = "".join(p.capitalize() for p in name.split("_"))
-            if name.lower() not in seen and "test" not in name.lower() and not name.startswith("__"):
-                seen.add(name.lower())
-                prominent.append((name, c.depth))
-
-        if not prominent:
-            for f in report.affected_files:
-                stem = Path(f).stem
-                cname = "".join(p.capitalize() for p in stem.split("_"))
-                if cname.lower() not in seen and "test" not in cname.lower() and not cname.startswith("__"):
-                    seen.add(cname.lower())
-                    prominent.append((cname, 1))
-
-        total = len(prominent)
-        for i, (name, depth) in enumerate(prominent):
-            prefix = " └── " if i == total - 1 else " ├── "
-            depth_label = f" (depth {depth})" if depth > 1 else ""
-            lines.append(f"{prefix}{name}{depth_label}")
-
+        excluded = [Path(f).stem for f in report.changed_files] + list(report.target_symbols)
+        prominent = collect_prominent_components(
+            affected_components=report.affected_components,
+            affected_files=report.affected_files,
+            excluded_names=excluded,
+        )
+        lines = format_dependency_tree(root_name, prominent, show_depth=True)
         return "\n".join(lines)

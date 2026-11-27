@@ -8,7 +8,7 @@ across Python, JavaScript/TypeScript, C/C++/Arduino, Java, Go, Shell, and SQL.
 import ast
 import re
 from pathlib import Path
-from typing import Dict, List, Optional, Set
+from typing import Dict, List, Optional, Set, Tuple
 
 from codebase_doctor.models import RiskCategory, RiskItem, RiskSeverity
 
@@ -22,21 +22,103 @@ class RiskAnalyzer:
     SQL_INJECTION_PATTERN = re.compile(
         r"""(?i)(execute|cursor\.execute|query)\s*\(\s*(?:f['"].*(?:SELECT|INSERT|UPDATE|DELETE).*\{.*\}|`.*(?:SELECT|INSERT|UPDATE|DELETE).*\$\{.*\}.*`|['"].*(?:SELECT|INSERT|UPDATE|DELETE).*['"]\s*\+\s*[a-zA-Z0-9_])"""
     )
-    CURRENCY_KEYWORDS = {"currency", "amount", "price", "fee", "tax", "rate", "cents", "payment"}
-    REFUND_KEYWORDS = {"refund", "partial_refund", "reversal", "chargeback"}
-    STATUS_KEYWORDS = {"status", "state", "sync", "transition", "settled", "pending"}
+    FINANCIAL_IDENTIFIERS: Set[str] = {
+        "currency",
+        "price",
+        "amount",
+        "fee",
+        "tax",
+        "invoice",
+        "refund",
+        "cents",
+        "total",
+        "balance",
+        "payment",
+        "subtotal",
+        "discount",
+    }
+    REFUND_KEYWORDS: Set[str] = {"refund", "partial_refund", "reversal", "chargeback"}
+    STATUS_KEYWORDS: Set[str] = {"status", "state", "sync", "transition", "settled", "pending"}
+
+    C_STYLE_COMMENT_EXTS: Set[str] = {
+        ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs",
+        ".c", ".cpp", ".cc", ".cxx", ".h", ".hpp", ".hxx", ".ino",
+        ".java", ".kt", ".scala", ".go", ".rs", ".cs", ".php",
+    }
+    HASH_COMMENT_EXTS: Set[str] = {
+        ".py", ".pyw", ".sh", ".bash", ".zsh", ".ps1",
+        ".yaml", ".yml", ".toml", ".env", ".ini", ".cfg", ".rb", ".php",
+    }
+    NON_CODE_BUSINESS_EXTS: Set[str] = {
+        ".sql", ".json", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".env",
+        ".md", ".txt", ".html", ".css", ".xml", ".ino",
+    }
+
+    _FLOAT_ARITH_LEFT_RE = re.compile(
+        r"""([a-zA-Z_][a-zA-Z0-9_]*)\s*[\*\/\+\-]\s*(\d+\.\d+)\b"""
+    )
+    _FLOAT_ARITH_RIGHT_RE = re.compile(
+        r"""\b(\d+\.\d+)\s*[\*\/\+\-]\s*([a-zA-Z_][a-zA-Z0-9_]*)"""
+    )
+    _FLOAT_ARITH_ANY_RE = re.compile(r"""[\*\/\+\-]\s*(\d+\.\d+)\b|\b(\d+\.\d+)\s*[\*\/\+\-]""")
+
+    @classmethod
+    def _strip_line_comment(cls, line: str, ext: str = "") -> str:
+        """Strips single-line comments outside of string literals."""
+        if not line:
+            return line
+
+        ext_lower = ext.lower()
+        check_hash = ext_lower in cls.HASH_COMMENT_EXTS or ext_lower == ""
+        check_slash = ext_lower in cls.C_STYLE_COMMENT_EXTS or ext_lower == ""
+        check_sql = ext_lower == ".sql"
+
+        in_quote: Optional[str] = None
+        escaped = False
+        i = 0
+        length = len(line)
+
+        while i < length:
+            ch = line[i]
+            if escaped:
+                escaped = False
+                i += 1
+                continue
+
+            if in_quote is not None:
+                if ch == "\\" and in_quote != "`":
+                    escaped = True
+                elif ch == in_quote:
+                    in_quote = None
+                i += 1
+                continue
+
+            if ch in ("'", '"', "`"):
+                in_quote = ch
+                i += 1
+                continue
+
+            if check_hash and ch == "#":
+                return line[:i]
+            if check_slash and line[i : i + 2] == "//":
+                return line[:i]
+            if check_sql and line[i : i + 2] == "--":
+                return line[:i]
+
+            i += 1
+
+        return line
 
     def analyze_file(self, file_path: str, source_code: str) -> List[RiskItem]:
         """Runs all security, logic, and safety checks on a source file across languages."""
         risks: List[RiskItem] = []
         lines = source_code.splitlines()
-
-        # 1. Universal Regex checks across all files and languages (secrets, SQLi)
-        risks.extend(self._check_regex_patterns(file_path, lines))
-
-        # 2. Language-specific checks
         ext = Path(file_path).suffix.lower()
 
+        # 1. Universal Regex checks across all files and languages (secrets, SQLi)
+        risks.extend(self._check_regex_patterns(file_path, lines, ext=ext))
+
+        # 2. Language-specific checks
         if ext in {".py", ".pyw"}:
             try:
                 tree = ast.parse(source_code, filename=file_path)
@@ -47,26 +129,42 @@ class RiskAnalyzer:
             except SyntaxError:
                 pass
         elif ext in {".c", ".cpp", ".cc", ".cxx", ".h", ".hpp", ".hxx", ".ino"}:
-            risks.extend(self._check_cpp_arduino_risks(file_path, lines))
+            risks.extend(self._check_cpp_arduino_risks(file_path, lines, ext=ext))
         elif ext in {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"}:
-            risks.extend(self._check_js_ts_risks(file_path, lines))
+            risks.extend(self._check_js_ts_risks(file_path, lines, ext=ext))
         elif ext in {".sh", ".bash", ".zsh", ".ps1"}:
-            risks.extend(self._check_shell_risks(file_path, lines))
+            risks.extend(self._check_shell_risks(file_path, lines, ext=ext))
         elif ext == ".sql":
-            risks.extend(self._check_sql_risks(file_path, lines))
+            risks.extend(self._check_sql_risks(file_path, lines, ext=ext))
 
         # 3. Universal cross-language business logic checks
-        risks.extend(self._check_universal_business_risks(file_path, lines))
+        risks.extend(self._check_universal_business_risks(file_path, lines, ext=ext))
 
-        return risks
+        # Deduplicate by (file_path, line_number, title) while preserving order
+        deduped: List[RiskItem] = []
+        seen: Set[Tuple[str, Optional[int], str]] = set()
+        for item in risks:
+            key = (item.file_path, item.line_number, item.title)
+            if key not in seen:
+                seen.add(key)
+                deduped.append(item)
 
-    def _check_regex_patterns(self, file_path: str, lines: List[str]) -> List[RiskItem]:
-        risks = []
+        return deduped
+
+    def _check_regex_patterns(self, file_path: str, lines: List[str], ext: str = "") -> List[RiskItem]:
+        risks: List[RiskItem] = []
         for idx, line in enumerate(lines, start=1):
+            clean = self._strip_line_comment(line, ext=ext)
+            if not clean.strip():
+                continue
+
             # Check hardcoded secret / credentials
-            if self.SECRET_PATTERN.search(line):
-                ignore_keywords = ["os.environ", "getenv", "process.env", "System.getenv", "std::getenv", "placeholder", "example"]
-                if not any(k in line for k in ignore_keywords):
+            if self.SECRET_PATTERN.search(clean):
+                ignore_keywords = [
+                    "os.environ", "getenv", "process.env",
+                    "System.getenv", "std::getenv", "placeholder", "example",
+                ]
+                if not any(k in clean for k in ignore_keywords):
                     risks.append(
                         RiskItem(
                             category=RiskCategory.SECURITY,
@@ -80,7 +178,7 @@ class RiskAnalyzer:
                     )
 
             # Check SQL injection string interpolation / concatenation
-            if self.SQL_INJECTION_PATTERN.search(line):
+            if self.SQL_INJECTION_PATTERN.search(clean):
                 risks.append(
                     RiskItem(
                         category=RiskCategory.SECURITY,
@@ -95,14 +193,17 @@ class RiskAnalyzer:
 
         return risks
 
-    def _check_cpp_arduino_risks(self, file_path: str, lines: List[str]) -> List[RiskItem]:
+    def _check_cpp_arduino_risks(self, file_path: str, lines: List[str], ext: str = ".cpp") -> List[RiskItem]:
         """Audits C, C++, and Arduino/ESP32 firmware for memory safety and hardware concurrency risks."""
-        risks = []
+        risks: List[RiskItem] = []
         is_ino = file_path.endswith(".ino") or "esp32" in file_path.lower() or "arduino" in file_path.lower()
 
         for idx, line in enumerate(lines, start=1):
-            clean = line.strip()
-            if clean.startswith("//") or clean.startswith("/*"):
+            stripped = line.strip()
+            if stripped.startswith("//") or stripped.startswith("/*"):
+                continue
+            clean = self._strip_line_comment(line, ext=ext).strip()
+            if not clean:
                 continue
 
             # Memory safety: Unbounded string operations (strcpy, strcat, sprintf, gets)
@@ -170,12 +271,12 @@ class RiskAnalyzer:
 
         return risks
 
-    def _check_js_ts_risks(self, file_path: str, lines: List[str]) -> List[RiskItem]:
+    def _check_js_ts_risks(self, file_path: str, lines: List[str], ext: str = ".js") -> List[RiskItem]:
         """Audits JavaScript and TypeScript files for security defects and race conditions."""
-        risks = []
+        risks: List[RiskItem] = []
         for idx, line in enumerate(lines, start=1):
-            clean = line.strip()
-            if clean.startswith("//"):
+            clean = self._strip_line_comment(line, ext=ext).strip()
+            if not clean or clean.startswith("/*"):
                 continue
 
             # Insecure code execution via eval() or new Function()
@@ -193,7 +294,9 @@ class RiskAnalyzer:
                 )
 
             # Insecure random number generation
-            if "Math.random" in clean and any(w in clean.lower() for w in ["token", "secret", "auth", "key", "session", "password"]):
+            if "Math.random" in clean and any(
+                w in clean.lower() for w in ["token", "secret", "auth", "key", "session", "password"]
+            ):
                 risks.append(
                     RiskItem(
                         category=RiskCategory.SECURITY,
@@ -222,12 +325,12 @@ class RiskAnalyzer:
 
         return risks
 
-    def _check_shell_risks(self, file_path: str, lines: List[str]) -> List[RiskItem]:
+    def _check_shell_risks(self, file_path: str, lines: List[str], ext: str = ".sh") -> List[RiskItem]:
         """Audits Shell scripts for destructive or dangerous execution."""
-        risks = []
+        risks: List[RiskItem] = []
         for idx, line in enumerate(lines, start=1):
-            clean = line.strip()
-            if clean.startswith("#"):
+            clean = self._strip_line_comment(line, ext=ext).strip()
+            if not clean:
                 continue
 
             if re.search(r"""rm\s+-rf\s+["']?\$[A-Za-z0-9_]+["']?""", clean):
@@ -257,12 +360,15 @@ class RiskAnalyzer:
 
         return risks
 
-    def _check_sql_risks(self, file_path: str, lines: List[str]) -> List[RiskItem]:
+    def _check_sql_risks(self, file_path: str, lines: List[str], ext: str = ".sql") -> List[RiskItem]:
         """Audits SQL files for unhashed passwords or dangerous schema operations."""
-        risks = []
+        risks: List[RiskItem] = []
         for idx, line in enumerate(lines, start=1):
-            if re.search(r"""\bpassword\s+(?:VARCHAR|TEXT|CHAR)\b""", line, re.IGNORECASE) and not any(
-                h in line.lower() for h in ["hash", "salt", "digest", "bcrypt", "argon"]
+            clean = self._strip_line_comment(line, ext=ext)
+            if not clean.strip():
+                continue
+            if re.search(r"""\bpassword\s+(?:VARCHAR|TEXT|CHAR)\b""", clean, re.IGNORECASE) and not any(
+                h in clean.lower() for h in ["hash", "salt", "digest", "bcrypt", "argon"]
             ):
                 risks.append(
                     RiskItem(
@@ -277,91 +383,189 @@ class RiskAnalyzer:
                 )
         return risks
 
-    def _check_universal_business_risks(self, file_path: str, lines: List[str]) -> List[RiskItem]:
-        """Audits financial & transaction files across languages for float precision and bounds."""
-        risks = []
-        file_lower = file_path.lower()
-        is_finance = any(k in file_lower for k in ["payment", "order", "invoice", "refund", "billing"])
-        if not is_finance:
+    def _contains_financial_identifier(self, text: str) -> bool:
+        lowered = text.lower()
+        return any(kw in lowered for kw in self.FINANCIAL_IDENTIFIERS)
+
+    def _check_universal_business_risks(
+        self, file_path: str, lines: List[str], ext: str = ""
+    ) -> List[RiskItem]:
+        """Audits non-Python code files for financial float precision and refund bounds."""
+        risks: List[RiskItem] = []
+        if ext in {".py", ".pyw"} or ext in self.NON_CODE_BUSINESS_EXTS:
             return risks
 
-        # If file is non-python (since python has AST check), check float math via regex
-        if not file_path.endswith((".py", ".pyw")):
-            for idx, line in enumerate(lines, start=1):
-                if any(w in line.lower() for w in ["tax", "fee", "rate", "currency", "convert", "total"]):
-                    if re.search(r"""[\*\/\+\-]\s*(?:0\.\d+|\d+\.\d+)""", line):
+        stripped_lines: List[str] = []
+        for idx, line in enumerate(lines, start=1):
+            clean = self._strip_line_comment(line, ext=ext)
+            stripped_lines.append(clean)
+            if not clean.strip():
+                continue
+
+            # Check float arithmetic paired with financial identifiers
+            context_window = " ".join(stripped_lines[max(0, len(stripped_lines) - 3) :])
+            if not self._contains_financial_identifier(context_window):
+                continue
+
+            flagged_line = False
+            for match in self._FLOAT_ARITH_LEFT_RE.finditer(clean):
+                ident, num_str = match.group(1), match.group(2)
+                val = float(num_str)
+                if val in (0.0, 1.0) and not self._contains_financial_identifier(ident):
+                    continue
+                flagged_line = True
+                break
+
+            if not flagged_line:
+                for match in self._FLOAT_ARITH_RIGHT_RE.finditer(clean):
+                    num_str, ident = match.group(1), match.group(2)
+                    val = float(num_str)
+                    if val in (0.0, 1.0) and not self._contains_financial_identifier(ident):
+                        continue
+                    flagged_line = True
+                    break
+
+            if not flagged_line:
+                for match in self._FLOAT_ARITH_ANY_RE.finditer(clean):
+                    num_str = match.group(1) or match.group(2)
+                    if num_str is None:
+                        continue
+                    val = float(num_str)
+                    if val in (0.0, 1.0):
+                        continue
+                    if self._contains_financial_identifier(clean):
+                        flagged_line = True
+                        break
+
+            if flagged_line:
+                risks.append(
+                    RiskItem(
+                        category=RiskCategory.BUSINESS_LOGIC,
+                        severity=RiskSeverity.HIGH,
+                        title="Currency Conversion Float Precision Risk",
+                        description=f"Floating-point arithmetic detected on line {idx}. Financial math must use fixed-point or integer cents.",
+                        file_path=file_path,
+                        line_number=idx,
+                        remediation="Replace floating-point math with integer cents or Decimal/BigDecimal.",
+                    )
+                )
+
+        # Check refund functions for bounds checks in non-Python code
+        clean_content = "\n".join(stripped_lines)
+        refund_fn_match = re.search(
+            r"""\b(?:function\s+\w*refund\w*|(?:async\s+)?\w*refund\w*\s*\([^)]*\)\s*(?:\{|=>))""",
+            clean_content,
+            re.IGNORECASE,
+        )
+        if refund_fn_match:
+            has_bounds = any(
+                sym in clean_content
+                for sym in ["<=", ">=", "remaining", "balance", "max_refund", "maxRefund"]
+            )
+            if not has_bounds:
+                line_num = clean_content[: refund_fn_match.start()].count("\n") + 1
+                risks.append(
+                    RiskItem(
+                        category=RiskCategory.BUSINESS_LOGIC,
+                        severity=RiskSeverity.HIGH,
+                        title="Refund Calculation Boundary Check Missing",
+                        description="Refund processing logic lacks explicit bounds checking against original transaction balance.",
+                        file_path=file_path,
+                        line_number=line_num,
+                        remediation="Add validation ensuring refund_amount <= remaining_balance before processing.",
+                    )
+                )
+
+        return risks
+
+    @staticmethod
+    def _extract_float_constant(node: ast.AST) -> Optional[float]:
+        if isinstance(node, ast.Constant) and isinstance(node.value, float) and not isinstance(node.value, bool):
+            return node.value
+        if (
+            isinstance(node, ast.UnaryOp)
+            and isinstance(node.op, (ast.USub, ast.UAdd))
+            and isinstance(node.operand, ast.Constant)
+            and isinstance(node.operand.value, float)
+            and not isinstance(node.operand.value, bool)
+        ):
+            return -node.operand.value if isinstance(node.op, ast.USub) else node.operand.value
+        return None
+
+    @staticmethod
+    def _collect_ast_identifiers(node: ast.AST) -> List[str]:
+        idents: List[str] = []
+        for child in ast.walk(node):
+            if isinstance(child, ast.Name):
+                idents.append(child.id)
+            elif isinstance(child, ast.Attribute):
+                idents.append(child.attr)
+            elif isinstance(child, ast.Constant) and isinstance(child.value, str):
+                idents.append(child.value)
+        return idents
+
+    def _check_python_business_logic_risks(
+        self, file_path: str, tree: ast.AST, lines: List[str]
+    ) -> List[RiskItem]:
+        risks: List[RiskItem] = []
+
+        # Walk AST tracking enclosing function name and parameter names
+        def visit_with_context(node: ast.AST, fn_name: str, fn_args: List[str]) -> None:
+            curr_fn_name = fn_name
+            curr_fn_args = fn_args
+
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                curr_fn_name = node.name
+                curr_fn_args = [arg.arg for arg in node.args.args]
+                curr_fn_args.extend(arg.arg for arg in node.args.kwonlyargs)
+
+            if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Mult, ast.Div, ast.Add, ast.Sub)):
+                left_float = self._extract_float_constant(node.left)
+                right_float = self._extract_float_constant(node.right)
+                float_val = left_float if left_float is not None else right_float
+
+                if float_val is not None:
+                    operand_idents = self._collect_ast_identifiers(node.left) + self._collect_ast_identifiers(node.right)
+                    has_direct_financial_operand = any(
+                        self._contains_financial_identifier(ident) for ident in operand_idents
+                    )
+
+                    raw_line = lines[node.lineno - 1] if 1 <= node.lineno <= len(lines) else ""
+                    clean_line = self._strip_line_comment(raw_line, ext=".py")
+                    context_parts = [curr_fn_name, *curr_fn_args, clean_line]
+                    has_financial_context = has_direct_financial_operand or any(
+                        self._contains_financial_identifier(part) for part in context_parts if part
+                    )
+
+                    is_trivial_zero_or_one = float_val in (0.0, 1.0)
+                    if has_financial_context and (not is_trivial_zero_or_one or has_direct_financial_operand):
                         risks.append(
                             RiskItem(
                                 category=RiskCategory.BUSINESS_LOGIC,
                                 severity=RiskSeverity.HIGH,
                                 title="Currency Conversion Float Precision Risk",
-                                description=f"Floating-point arithmetic detected on line {idx}. Financial math must use fixed-point or integer cents.",
+                                description=(
+                                    f"Floating-point arithmetic detected on line {node.lineno}. "
+                                    "Financial math must use decimal.Decimal to avoid rounding drift."
+                                ),
                                 file_path=file_path,
-                                line_number=idx,
-                                remediation="Replace floating-point math with integer cents or Decimal/BigDecimal.",
+                                line_number=node.lineno,
+                                affected_symbol=curr_fn_name or None,
+                                remediation="Replace floating-point numbers with decimal.Decimal.",
                             )
                         )
-                        break
 
-            # Check refund bounds
-            content = "\n".join(lines)
-            if any(k in content.lower() for k in self.REFUND_KEYWORDS):
-                has_bounds = any(sym in content for sym in ["<=", ">=", "remaining", "balance", "max_refund"])
-                if not has_bounds:
-                    risks.append(
-                        RiskItem(
-                            category=RiskCategory.BUSINESS_LOGIC,
-                            severity=RiskSeverity.HIGH,
-                            title="Refund Calculation Boundary Check Missing",
-                            description="Refund processing logic lacks explicit bounds checking against original transaction balance.",
-                            file_path=file_path,
-                            line_number=1,
-                            remediation="Add validation ensuring refund_amount <= remaining_balance before processing.",
-                        )
-                    )
+            for child in ast.iter_child_nodes(node):
+                visit_with_context(child, curr_fn_name, curr_fn_args)
 
-        return risks
+        visit_with_context(tree, "", [])
 
-    def _check_python_business_logic_risks(self, file_path: str, tree: ast.AST, lines: List[str]) -> List[RiskItem]:
-        risks = []
-        file_lower = file_path.lower()
-        is_payment_or_finance = any(k in file_lower for k in ["payment", "order", "invoice", "refund", "billing"])
-
-        if not is_payment_or_finance:
-            return risks
-
+        # Refund boundary check — reset per function
         for node in ast.walk(tree):
-            if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Mult, ast.Div, ast.Add, ast.Sub)):
-                if isinstance(node.left, ast.Constant) and isinstance(node.left.value, float):
-                    risks.append(
-                        RiskItem(
-                            category=RiskCategory.BUSINESS_LOGIC,
-                            severity=RiskSeverity.HIGH,
-                            title="Currency Conversion Float Precision Risk",
-                            description=f"Floating-point arithmetic detected on line {node.lineno}. Financial math must use decimal.Decimal to avoid rounding drift.",
-                            file_path=file_path,
-                            line_number=node.lineno,
-                            remediation="Replace floating-point numbers with decimal.Decimal.",
-                        )
-                    )
-                    break
-                elif isinstance(node.right, ast.Constant) and isinstance(node.right.value, float):
-                    risks.append(
-                        RiskItem(
-                            category=RiskCategory.BUSINESS_LOGIC,
-                            severity=RiskSeverity.HIGH,
-                            title="Currency Conversion Float Precision Risk",
-                            description=f"Floating-point arithmetic detected on line {node.lineno}. Financial math must use decimal.Decimal to avoid rounding drift.",
-                            file_path=file_path,
-                            line_number=node.lineno,
-                            remediation="Replace floating-point numbers with decimal.Decimal.",
-                        )
-                    )
-                    break
-
-        has_refund_bounds_check = False
-        for node in ast.walk(tree):
-            if isinstance(node, ast.FunctionDef) and any(k in node.name.lower() for k in self.REFUND_KEYWORDS):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(
+                k in node.name.lower() for k in self.REFUND_KEYWORDS
+            ):
+                has_refund_bounds_check = False
                 for child in ast.walk(node):
                     if isinstance(child, (ast.Compare, ast.If)):
                         has_refund_bounds_check = True
@@ -380,8 +584,11 @@ class RiskAnalyzer:
                         )
                     )
 
+        # Payment status synchronization check
         for node in ast.walk(tree):
-            if isinstance(node, ast.FunctionDef) and any(k in node.name.lower() for k in ["process_payment", "settle", "charge"]):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(
+                k in node.name.lower() for k in ["process_payment", "settle", "charge"]
+            ):
                 code_text = ast.unparse(node) if hasattr(ast, "unparse") else ""
                 if "status" in code_text and "try" in code_text and "except" in code_text:
                     if "FAILED" not in code_text and "ERROR" not in code_text:
@@ -443,7 +650,8 @@ class _RiskVisitor(ast.NodeVisitor):
         # Insecure random
         if func_name in ("random.random", "random.randint", "random.choice"):
             for line_idx in range(max(0, node.lineno - 2), min(len(self.lines), node.lineno + 1)):
-                if any(w in self.lines[line_idx].lower() for w in ["token", "secret", "auth", "session", "key", "password"]):
+                stripped = RiskAnalyzer._strip_line_comment(self.lines[line_idx], ext=".py").lower()
+                if any(w in stripped for w in ["token", "secret", "auth", "session", "key", "password"]):
                     self.risks.append(
                         RiskItem(
                             category=RiskCategory.SECURITY,
