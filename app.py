@@ -4,6 +4,7 @@ Web interface for Repository Q&A, Architecture Exploration, Change Impact Analys
 Git Diff Review, Risk Auditing, and Report Exports.
 """
 
+import html
 import os
 import sys
 import tempfile
@@ -23,6 +24,7 @@ sys.path.insert(0, os.path.abspath(os.path.dirname(__file__)))
 
 from codebase_doctor.doctor import CodebaseDoctor
 from codebase_doctor.llm_provider import BaseLLMProvider, get_llm_provider
+from codebase_doctor.rag import GraphRAG
 from codebase_doctor.repo_manager import RepoManager
 
 st.set_page_config(
@@ -271,6 +273,8 @@ if "repo_input" not in st.session_state:
     st.session_state["repo_input"] = "demo_repo"
 if "refresh_nonces" not in st.session_state:
     st.session_state["refresh_nonces"] = {}
+if "sync_count" not in st.session_state:
+    st.session_state["sync_count"] = 0
 
 repo_input = st.sidebar.text_input(
     "Repository Path or Git URL",
@@ -293,7 +297,16 @@ with ctrl_col2:
 if refresh_clicked and repo_input:
     nonces = st.session_state["refresh_nonces"]
     nonces[repo_input] = nonces.get(repo_input, 0) + 1
-    for state_key in ("single_impact_report", "single_impact_file", "single_test_execution", "single_saved_path", "changeset_report", "changeset_exec"):
+    for state_key in (
+        "single_impact_report",
+        "single_impact_file",
+        "single_test_execution",
+        "single_saved_path",
+        "changeset_report",
+        "changeset_exec",
+        "export_bundle",
+        "session_rags",
+    ):
         st.session_state.pop(state_key, None)
 
 active_llm = _resolve_sidebar_llm()
@@ -307,7 +320,6 @@ refresh_nonce = st.session_state["refresh_nonces"].get(repo_input, 0)
 try:
     with st.spinner(f"Indexing repository '{repo_input}'..."):
         doctor = load_indexed_repo(repo_input, refresh_nonce)
-    doctor.llm = active_llm
     stats = doctor.graph.get_stats()
 except Exception as exc:
     st.error(f"Failed to load repository '{repo_input}': {exc}")
@@ -330,6 +342,7 @@ with st.sidebar.expander("Repository Status & Sync", expanded=False):
         try:
             inc_res = doctor.scan(incremental=True)
             st.session_state["last_inc_scan"] = inc_res
+            st.session_state["sync_count"] = st.session_state.get("sync_count", 0) + 1
             stats = doctor.graph.get_stats()
         except Exception as exc:
             st.error(f"Incremental scan failed: {exc}")
@@ -354,11 +367,13 @@ if doctor.repo_manager.scope_subpath:
 if doctor.repo_manager.focus_file:
     scope_parts.append(f"Focus: {doctor.repo_manager.focus_file}")
 
+repo_display = html.escape(str(doctor.repo_manager.remote_url or doctor.repo_root), quote=True)
+escaped_scope = " | ".join(html.escape(part, quote=True) for part in scope_parts)
 st.markdown(
     f"""
     <div class="ckg-header">
         <div class="ckg-title">Codebase Knowledge Graph</div>
-        <p class="ckg-subtitle">Repository: <code>{doctor.repo_manager.remote_url or doctor.repo_root}</code> | {' | '.join(scope_parts)}</p>
+        <p class="ckg-subtitle">Repository: <code>{repo_display}</code> | {escaped_scope}</p>
     </div>
     """,
     unsafe_allow_html=True,
@@ -412,8 +427,22 @@ with tab_ask:
             for m in chat_history
             if m.get("role") in ("user", "assistant") and m.get("content")
         ]
+        session_rags = st.session_state.setdefault("session_rags", {})
+        rag_cache_key = (repo_chat_key, id(doctor.graph), st.session_state.get("sync_count", 0))
+        session_rag = session_rags.get(rag_cache_key)
+        if session_rag is None:
+            session_rag = GraphRAG(
+                graph=doctor.graph,
+                llm=active_llm,
+                repo_manager=doctor.repo_manager,
+                risks_by_file=doctor.risks_by_file,
+            )
+            session_rags[rag_cache_key] = session_rag
+        else:
+            session_rag.llm = active_llm
+
         with st.spinner("Retrieving graph context and generating response..."):
-            resp = doctor.ask(clean_q, history=prior_turns)
+            resp = session_rag.answer_query(clean_q, history=prior_turns)
 
         chat_history.append({"role": "user", "content": clean_q})
         chat_history.append({
@@ -871,11 +900,14 @@ with tab_export:
             key="export_include_tests",
         )
 
-        cache_entry = st.session_state.get("export_bundle")
-        needs_refresh = (
-            cache_entry is None
-            or cache_entry.get("target") != export_target
-            or cache_entry.get("repo") != str(doctor.scan_root)
+        sync_count = st.session_state.get("sync_count", 0)
+        current_export_key = (
+            repo_input,
+            str(doctor.scan_root),
+            refresh_nonce,
+            sync_count,
+            export_target,
+            include_tests,
         )
 
         if st.button("Generate Export Reports", type="primary", key="btn_generate_exports"):
@@ -887,41 +919,35 @@ with tab_export:
                 md_doc = doctor.reporter.generate_markdown(rep, exec_res)
                 html_doc = _render_html_report_bytes(doctor, rep, exec_res)
                 st.session_state["export_bundle"] = {
-                    "repo": str(doctor.scan_root),
+                    "key": current_export_key,
                     "target": export_target,
                     "md": md_doc,
                     "html": html_doc,
                     "has_tests": exec_res is not None,
                 }
-        elif needs_refresh:
-            rep = doctor.analyze_change(export_target)
-            md_doc = doctor.reporter.generate_markdown(rep, None)
-            html_doc = _render_html_report_bytes(doctor, rep, None)
-            st.session_state["export_bundle"] = {
-                "repo": str(doctor.scan_root),
-                "target": export_target,
-                "md": md_doc,
-                "html": html_doc,
-                "has_tests": False,
-            }
 
-        bundle = st.session_state["export_bundle"]
-        dl_col1, dl_col2 = st.columns(2)
-        with dl_col1:
-            st.download_button(
-                label="Download Markdown Report",
-                data=bundle["md"],
-                file_name=f"codebase_doctor_report_{Path(export_target).stem}.md",
-                mime="text/markdown",
-                width="stretch",
-            )
-        with dl_col2:
-            st.download_button(
-                label="Download HTML Report",
-                data=bundle["html"],
-                file_name=f"codebase_doctor_report_{Path(export_target).stem}.html",
-                mime="text/html",
-                width="stretch",
-            )
+        bundle = st.session_state.get("export_bundle")
+        if bundle and bundle.get("key") == current_export_key:
+            dl_col1, dl_col2 = st.columns(2)
+            with dl_col1:
+                st.download_button(
+                    label="Download Markdown Report",
+                    data=bundle["md"],
+                    file_name=f"codebase_doctor_report_{Path(export_target).stem}.md",
+                    mime="text/markdown",
+                    width="stretch",
+                )
+            with dl_col2:
+                st.download_button(
+                    label="Download HTML Report",
+                    data=bundle["html"],
+                    file_name=f"codebase_doctor_report_{Path(export_target).stem}.html",
+                    mime="text/html",
+                    width="stretch",
+                )
+        elif bundle is not None:
+            st.info("Target, test option, or repository state changed. Click Generate Export Reports to update.")
+        else:
+            st.caption("Click Generate Export Reports to prepare Markdown and HTML downloads.")
     else:
         st.info("No source files available for report export.")

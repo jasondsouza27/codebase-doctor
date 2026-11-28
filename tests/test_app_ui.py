@@ -14,6 +14,8 @@ import streamlit as st
 
 from codebase_doctor.cli import main
 from codebase_doctor.doctor import CodebaseDoctor
+from codebase_doctor.impact import ImpactAnalyzer
+from codebase_doctor.repo_manager import RepoManager
 from codebase_doctor.visualizer import GraphVisualizer
 
 APP_PATH = str(Path(__file__).resolve().parent.parent / "app.py")
@@ -117,14 +119,26 @@ def test_streamlit_app_renders_cleanly_and_switches_llm_without_reclone(monkeypa
     st.cache_resource.clear()
 
     scan_count = 0
+    captured_doctors = []
     orig_scan = CodebaseDoctor.scan
 
     def counting_scan(self, *args, **kwargs):
         nonlocal scan_count
         scan_count += 1
+        captured_doctors.append(self)
         return orig_scan(self, *args, **kwargs)
 
     monkeypatch.setattr(CodebaseDoctor, "scan", counting_scan)
+
+    analyze_count = 0
+    orig_analyze = ImpactAnalyzer.analyze_change
+
+    def counting_analyze(self, *args, **kwargs):
+        nonlocal analyze_count
+        analyze_count += 1
+        return orig_analyze(self, *args, **kwargs)
+
+    monkeypatch.setattr(ImpactAnalyzer, "analyze_change", counting_analyze)
 
     # Prevent any eager localhost Ollama probing during default startup
     monkeypatch.setattr(
@@ -139,6 +153,10 @@ def test_streamlit_app_renders_cleanly_and_switches_llm_without_reclone(monkeypa
 
     assert not at.exception
     assert scan_count == 1
+    assert analyze_count == 0  # Export Reports must not run analyze_change eagerly on startup
+    assert len(captured_doctors) == 1
+    orig_rag_llm = captured_doctors[0].rag.llm
+    orig_test_gen_llm = captured_doctors[0].test_generator.llm
 
     # Check zero Streamlit deprecation warnings across warnings, logs, and UI warning widgets
     warning_texts = [str(w.message) for w in recorded_warnings]
@@ -197,18 +215,103 @@ def test_streamlit_app_renders_cleanly_and_switches_llm_without_reclone(monkeypa
     assert not at.exception
     assert scan_count == 1
 
-    # Switch model -> must NOT re-scan repo
+    # Switch model -> must NOT re-scan repo and must NOT mutate shared cached CodebaseDoctor.llm
     model_boxes = [sb for sb in at.sidebar.selectbox if "Model" in sb.label]
     assert model_boxes
     model_boxes[0].select("gemini-2.5-flash").run()
     assert not at.exception
     assert scan_count == 1
 
-    # Export Reports offers both Markdown and HTML download buttons without mutating demo_repo/tests/
+    assert len(captured_doctors) == 1
+    cached_doc = captured_doctors[0]
+    assert cached_doc._llm is None
+    assert cached_doc.rag.llm is orig_rag_llm
+    assert cached_doc.test_generator.llm is orig_test_gen_llm
+
+    # Submitting a question while Google Gemini is selected uses per-session GeminiProvider
+    # (which falls back cleanly when key is missing) without mutating cached_doc._llm or cached_doc.rag.llm
+    at.chat_input[0].set_value("How does OrderService work?").run()
+    assert not at.exception
+    assert scan_count == 1
+    assert cached_doc._llm is None
+    assert cached_doc.rag.llm is orig_rag_llm
+    assert any("Cloud provider failed" in w.value for w in at.warning)
+
+    # Export Reports generates on demand when clicked, invalidates when include_tests/refresh changes
+    assert len(at.download_button) == 0
+    gen_btns = [b for b in at.button if "Generate Export Reports" in b.label]
+    assert len(gen_btns) == 1
+    gen_btns[0].click().run()
+    assert not at.exception
+
     dl_labels = [b.label for b in at.download_button]
     assert any("Markdown" in lbl for lbl in dl_labels)
     assert any("HTML" in lbl for lbl in dl_labels)
     assert not list((Path("demo_repo") / "tests").glob("test_generated_*.py"))
+
+    # Changing include_tests invalidates the stale export bundle until regenerated
+    inc_checks = [cb for cb in at.checkbox if "ephemeral verification tests" in cb.label]
+    assert len(inc_checks) == 1
+    inc_checks[0].check().run()
+    assert not at.exception
+    assert len(at.download_button) == 0
+
+    # Regenerate with ephemeral tests enabled -> produces both downloads cleanly without repo mutation
+    gen_btns = [b for b in at.button if "Generate Export Reports" in b.label]
+    gen_btns[0].click().run()
+    assert not at.exception
+    dl_labels_after = [b.label for b in at.download_button]
+    assert any("Markdown" in lbl for lbl in dl_labels_after)
+    assert any("HTML" in lbl for lbl in dl_labels_after)
+    assert not list((Path("demo_repo") / "tests").glob("test_generated_*.py"))
+
+
+def test_streamlit_app_escapes_html_in_repo_banner_and_isolates_cached_doctor(monkeypatch, tmp_path):
+    for env_var in ("GROQ_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENAI_API_KEY"):
+        monkeypatch.delenv(env_var, raising=False)
+
+    st.cache_resource.clear()
+
+    malicious_dir = tmp_path / "repo_xss"
+    malicious_dir.mkdir()
+    (malicious_dir / "mod.py").write_text("def ping():\n    return 'ok'\n", encoding="utf-8")
+
+    # Simulate a remote URL / branch / subpath / focus_file containing HTML/script payloads
+    orig_init = RepoManager.__init__
+
+    def fake_init(self, root_path, *args, **kwargs):
+        orig_init(self, str(malicious_dir), *args, **kwargs)
+        self.remote_url = 'https://github.com/org/repo"<script>alert(1)</script>'
+        self.branch = "feat/<img src=x onerror=alert(2)>"
+        self.scope_subpath = "packages/<b>sub</b>"
+        self.focus_file = "mod.py?<script>alert(3)</script>"
+
+    monkeypatch.setattr(RepoManager, "__init__", fake_init)
+
+    captured_doctors = []
+    orig_scan = CodebaseDoctor.scan
+
+    def capture_scan(self, *args, **kwargs):
+        captured_doctors.append(self)
+        return orig_scan(self, *args, **kwargs)
+
+    monkeypatch.setattr(CodebaseDoctor, "scan", capture_scan)
+
+    at = AppTest.from_file(APP_PATH, default_timeout=25).run()
+    assert not at.exception
+
+    rendered_md = "\n".join(el.value for el in at.markdown)
+    assert "<script>" not in rendered_md
+    assert "<img " not in rendered_md
+    assert "<b>sub</b>" not in rendered_md
+    assert "&lt;script&gt;" in rendered_md
+
+    # Switching provider in a session must not mutate the shared cached CodebaseDoctor
+    engine_boxes = [sb for sb in at.sidebar.selectbox if sb.label == "AI Engine"]
+    engine_boxes[0].select("OpenAI").run()
+    assert not at.exception
+    assert len(captured_doctors) == 1
+    assert captured_doctors[0]._llm is None
 
 
 def test_streamlit_app_surfaces_load_errors_and_keeps_tests_ephemeral(monkeypatch):
