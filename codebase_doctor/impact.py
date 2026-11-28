@@ -4,6 +4,7 @@ Computes the blast radius of a change using reverse dependency traversal,
 identifies affected downstream components, risk areas, and suggested tests.
 """
 
+import posixpath
 import re
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
@@ -60,21 +61,37 @@ class ImpactAnalyzer:
         self.risk_analyzer = risk_analyzer or RiskAnalyzer()
         self.repo_root = Path(repo_root).resolve() if repo_root is not None else None
 
+    @staticmethod
+    def _normalize_path(path_str: str) -> str:
+        """Normalizes a file path to collapsed forward-slash POSIX form."""
+        if not path_str:
+            return path_str
+        cleaned = path_str.replace("\\", "/")
+        norm = posixpath.normpath(cleaned)
+        return "" if norm == "." else norm
+
     def _read_repo_file(self, file_path: str) -> str:
-        """Reads a file relative to repo_root (if set) or as-is, with UTF-8/latin-1 fallback."""
-        candidates: List[Path] = []
-        raw_path = Path(file_path)
-        if self.repo_root is not None and not raw_path.is_absolute():
-            candidates.append(self.repo_root / raw_path)
-        candidates.append(raw_path)
+        """Reads a file relative to repo_root first, falling back to CWD, with UTF-8/latin-1 fallback."""
+        rel_paths: List[Path] = []
+        norm_req = self._normalize_path(file_path)
+        if norm_req:
+            rel_paths.append(Path(norm_req))
 
         # Also check symbol's recorded file_path in case caller passed a basename
-        syms = self.graph.get_symbols_for_file(file_path)
+        syms = self.graph.get_symbols_for_file(norm_req or file_path)
         if syms:
-            sym_path = Path(syms[0].file_path)
-            if self.repo_root is not None and not sym_path.is_absolute():
-                candidates.append(self.repo_root / sym_path)
-            candidates.append(sym_path)
+            sym_norm = self._normalize_path(syms[0].file_path)
+            if sym_norm and Path(sym_norm) not in rel_paths:
+                rel_paths.append(Path(sym_norm))
+
+        candidates: List[Path] = []
+        if self.repo_root is not None:
+            for p in rel_paths:
+                if not p.is_absolute():
+                    candidates.append(self.repo_root / p)
+
+        for p in rel_paths:
+            candidates.append(p)
 
         for cand in candidates:
             if cand.exists() and cand.is_file():
@@ -96,7 +113,7 @@ class ImpactAnalyzer:
         Analyzes the impact of changing a specific file or symbol.
         target can be a file path (e.g. 'payment_service.py') or symbol ('PaymentService').
         """
-        norm_target = target.replace("\\", "/")
+        norm_target = self._normalize_path(target)
 
         # 1. Identify target symbols
         target_symbols: List[Symbol] = []
@@ -426,7 +443,8 @@ class ImpactAnalyzer:
         Computes union of affected components, deduplicates downstream dependents keeping minimum depth,
         combines risk areas, and suggests verification tests.
         """
-        norm_files = [f.replace("\\", "/") for f in changed_files if f and f.strip()]
+        norm_files = [self._normalize_path(f) for f in changed_files if f and f.strip()]
+        norm_files = [f for f in norm_files if f]
         if not norm_files:
             return ChangesetImpactReport(
                 changed_files=[],
@@ -508,7 +526,7 @@ class ImpactAnalyzer:
         affected_files_set: Set[str] = set()
         for rep in per_file_reports.values():
             for af in rep.affected_files:
-                af_norm = af.replace("\\", "/").lower()
+                af_norm = self._normalize_path(af).lower()
                 if af_norm not in changed_file_set and Path(af).name.lower() not in changed_file_names:
                     affected_files_set.add(af)
         affected_files = sorted(list(affected_files_set))

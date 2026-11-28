@@ -84,3 +84,63 @@ def identity_scale(x):
     return x * 1.0
 '''
     assert analyzer.analyze_file("math_utils.py", math_code) == []
+
+
+def test_risk_analyzer_avoids_substring_false_positives_for_financial_identifiers():
+    analyzer = RiskAnalyzer()
+
+    non_financial_py = '''
+def score_syntax(syntax, feedback, coffee, accents, paramount):
+    return (syntax * 1.5) + (feedback * 0.8) + (coffee * 1.25) + (accents * 0.5) + (paramount * 1.1)
+'''
+    assert analyzer.analyze_file("metrics.py", non_financial_py) == []
+
+    non_financial_ts = '''
+export function scoreFeedback(syntax: number, feedback: number, paramount: number): number {
+    return syntax * 1.5 + feedback * 0.8 + paramount * 1.2;
+}
+'''
+    assert analyzer.analyze_file("metrics.ts", non_financial_ts) == []
+
+    compound_financial_py = '''
+def apply_rates(unit_price, taxRate):
+    return (unit_price * 1.08) + (taxRate * 0.5)
+'''
+    compound_risks = analyzer.analyze_file("pricing.py", compound_financial_py)
+    assert any("float" in r.title.lower() or "currency" in r.title.lower() for r in compound_risks)
+
+
+def test_risk_analyzer_non_python_float_and_multi_function_refund_checks():
+    analyzer = RiskAnalyzer()
+
+    ts_float_code = '''
+export function computeCheckout(price: number): number {
+    return price * 1.0825;
+}
+'''
+    ts_risks = analyzer.analyze_file("checkout.ts", ts_float_code)
+    assert any("float" in r.title.lower() or "currency" in r.title.lower() for r in ts_risks)
+
+    ts_non_financial = '''
+export function scaleVector(delta: number): number {
+    return delta * 1.5;
+}
+'''
+    assert analyzer.analyze_file("physics.ts", ts_non_financial) == []
+
+    js_refund_code = '''
+function refundChecked(amount, balance) {
+    if (amount <= balance) {
+        return amount;
+    }
+    throw new Error("Exceeds balance");
+}
+
+function refundUnchecked(amount) {
+    return dispatchTransfer(amount);
+}
+'''
+    refund_risks = analyzer.analyze_file("refunds.js", js_refund_code)
+    refund_boundary = [r for r in refund_risks if "refund" in r.title.lower()]
+    assert len(refund_boundary) == 1
+    assert refund_boundary[0].affected_symbol == "refundUnchecked"

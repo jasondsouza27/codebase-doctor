@@ -25,17 +25,27 @@ class RiskAnalyzer:
     FINANCIAL_IDENTIFIERS: Set[str] = {
         "currency",
         "price",
+        "prices",
         "amount",
+        "amounts",
         "fee",
+        "fees",
         "tax",
+        "taxes",
         "invoice",
+        "invoices",
         "refund",
+        "refunds",
         "cents",
         "total",
+        "totals",
         "balance",
+        "balances",
         "payment",
+        "payments",
         "subtotal",
         "discount",
+        "discounts",
     }
     REFUND_KEYWORDS: Set[str] = {"refund", "partial_refund", "reversal", "chargeback"}
     STATUS_KEYWORDS: Set[str] = {"status", "state", "sync", "transition", "settled", "pending"}
@@ -383,9 +393,91 @@ class RiskAnalyzer:
                 )
         return risks
 
+    _WORD_BOUNDARY_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z]|\d|$)|[A-Z]?[a-z]+|\d+")
+    _NON_PY_REFUND_DECL_RE = re.compile(
+        r"""(?:^|\n)[ \t]*(?:(?:export|public|private|protected|internal|static|async|virtual|override|const|let|var|def|func|fn|function)[ \t]+)*(?:[A-Za-z_][\w<>\[\], \t\*&]*[ \t]+)?([A-Za-z_]\w*)[ \t]*(?:=[ \t]*(?:async[ \t]*)?\([^)]*\)[ \t]*=>|\([^)]*\)[ \t]*(?:->[ \t]*[^{\n]+|:[ \t]*[^{\n]+)?[ \t]*(?:\{|=>))""",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def _split_identifier_tokens(cls, text: str) -> List[str]:
+        """Splits snake_case and camelCase identifiers into lowercase word tokens."""
+        tokens: List[str] = []
+        for ident in re.findall(r"[A-Za-z0-9_]+", text):
+            for underscore_part in ident.split("_"):
+                if not underscore_part:
+                    continue
+                parts = cls._WORD_BOUNDARY_RE.findall(underscore_part)
+                if parts:
+                    tokens.extend(p.lower() for p in parts)
+                else:
+                    tokens.append(underscore_part.lower())
+        return tokens
+
     def _contains_financial_identifier(self, text: str) -> bool:
-        lowered = text.lower()
-        return any(kw in lowered for kw in self.FINANCIAL_IDENTIFIERS)
+        tokens = self._split_identifier_tokens(text)
+        return any(tok in self.FINANCIAL_IDENTIFIERS for tok in tokens)
+
+    @staticmethod
+    def _extract_brace_or_arrow_block(content: str, decl_start: int, match_end: int) -> str:
+        """Extracts a function body bounded by matching braces or a single-line arrow expression."""
+        header = content[decl_start:match_end]
+        open_brace_offset = header.rfind("{")
+        if open_brace_offset != -1:
+            idx = decl_start + open_brace_offset
+            depth = 0
+            in_quote: Optional[str] = None
+            escaped = False
+            length = len(content)
+            while idx < length:
+                ch = content[idx]
+                if escaped:
+                    escaped = False
+                    idx += 1
+                    continue
+                if in_quote is not None:
+                    if ch == "\\" and in_quote != "`":
+                        escaped = True
+                    elif ch == in_quote:
+                        in_quote = None
+                    idx += 1
+                    continue
+                if ch in ("'", '"', "`"):
+                    in_quote = ch
+                elif ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        return content[decl_start : idx + 1]
+                idx += 1
+            return content[decl_start:]
+
+        # Single-line arrow expression without braces
+        newline_idx = content.find("\n", match_end)
+        end_idx = newline_idx if newline_idx != -1 else len(content)
+        return content[decl_start:end_idx]
+
+    def _extract_non_python_refund_blocks(self, clean_content: str) -> List[Tuple[int, str, str]]:
+        """Extracts `(line_number, function_name, body_text)` for each non-Python refund function."""
+        blocks: List[Tuple[int, str, str]] = []
+        for match in self._NON_PY_REFUND_DECL_RE.finditer(clean_content):
+            fn_name = match.group(1)
+            if fn_name.lower() in {"if", "while", "for", "switch", "catch"}:
+                continue
+            if not any(k in fn_name.lower() for k in self.REFUND_KEYWORDS):
+                continue
+            decl_start = match.start(1)
+            # Ensure this isn't a method call like obj.refund(...)
+            line_start = clean_content.rfind("\n", 0, decl_start) + 1
+            prefix = clean_content[line_start:decl_start].rstrip()
+            if prefix.endswith(".") or prefix.endswith("->") or prefix.endswith("::"):
+                continue
+
+            line_num = clean_content[:decl_start].count("\n") + 1
+            block_text = self._extract_brace_or_arrow_block(clean_content, decl_start, match.end())
+            blocks.append((line_num, fn_name, block_text))
+        return blocks
 
     def _check_universal_business_risks(
         self, file_path: str, lines: List[str], ext: str = ""
@@ -413,8 +505,9 @@ class RiskAnalyzer:
                 val = float(num_str)
                 if val in (0.0, 1.0) and not self._contains_financial_identifier(ident):
                     continue
-                flagged_line = True
-                break
+                if self._contains_financial_identifier(ident) or self._contains_financial_identifier(clean):
+                    flagged_line = True
+                    break
 
             if not flagged_line:
                 for match in self._FLOAT_ARITH_RIGHT_RE.finditer(clean):
@@ -422,8 +515,9 @@ class RiskAnalyzer:
                     val = float(num_str)
                     if val in (0.0, 1.0) and not self._contains_financial_identifier(ident):
                         continue
-                    flagged_line = True
-                    break
+                    if self._contains_financial_identifier(ident) or self._contains_financial_identifier(clean):
+                        flagged_line = True
+                        break
 
             if not flagged_line:
                 for match in self._FLOAT_ARITH_ANY_RE.finditer(clean):
@@ -450,28 +544,23 @@ class RiskAnalyzer:
                     )
                 )
 
-        # Check refund functions for bounds checks in non-Python code
+        # Check each non-Python refund function block independently for bounds checks
         clean_content = "\n".join(stripped_lines)
-        refund_fn_match = re.search(
-            r"""\b(?:function\s+\w*refund\w*|(?:async\s+)?\w*refund\w*\s*\([^)]*\)\s*(?:\{|=>))""",
-            clean_content,
-            re.IGNORECASE,
-        )
-        if refund_fn_match:
+        for line_num, fn_name, block_text in self._extract_non_python_refund_blocks(clean_content):
             has_bounds = any(
-                sym in clean_content
+                sym in block_text
                 for sym in ["<=", ">=", "remaining", "balance", "max_refund", "maxRefund"]
             )
             if not has_bounds:
-                line_num = clean_content[: refund_fn_match.start()].count("\n") + 1
                 risks.append(
                     RiskItem(
                         category=RiskCategory.BUSINESS_LOGIC,
                         severity=RiskSeverity.HIGH,
                         title="Refund Calculation Boundary Check Missing",
-                        description="Refund processing logic lacks explicit bounds checking against original transaction balance.",
+                        description=f"Method '{fn_name}' handles refunds without explicit bounds checking against original transaction balance.",
                         file_path=file_path,
                         line_number=line_num,
+                        affected_symbol=fn_name,
                         remediation="Add validation ensuring refund_amount <= remaining_balance before processing.",
                     )
                 )

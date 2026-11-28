@@ -184,3 +184,128 @@ def test_reporter_escapes_html_output(tmp_path):
     pr_md = reporter.generate_pr_markdown(cs_report, execution)
     assert "github.com/codebase-doctor" not in pr_md
     assert "Automated Architectural Safeguard Report" not in pr_md
+
+
+def test_formatting_helpers_normalize_dedup_and_tree():
+    from codebase_doctor.formatting import (
+        collect_prominent_components,
+        format_dependency_tree,
+        normalize_component_name,
+    )
+
+    assert normalize_component_name("order_service") == "OrderService"
+    assert normalize_component_name("PaymentService") == "PaymentService"
+    assert normalize_component_name("  ") == ""
+
+    nodes = [
+        ImpactNode("order_service", "order_service.py", SymbolType.MODULE, depth=2),
+        ImpactNode("OrderService", "order_service.py", SymbolType.CLASS, depth=1),
+        ImpactNode("__init__", "__init__.py", SymbolType.MODULE, depth=1),
+        ImpactNode("test_orders", "tests/test_orders.py", SymbolType.TEST, depth=1),
+        ImpactNode("PaymentService", "payment_service.py", SymbolType.CLASS, depth=1),
+    ]
+    prominent = collect_prominent_components(
+        affected_components=nodes,
+        affected_files=["order_service.py", "invoice_service.py"],
+        excluded_names=["PaymentService"],
+    )
+    assert prominent == [("OrderService", 1)]
+
+    fallback = collect_prominent_components(
+        affected_components=[],
+        affected_files=["invoice_service.py", "tests/test_invoice.py", "__init__.py"],
+        excluded_names=["PaymentService"],
+    )
+    assert fallback == [("InvoiceService", 1)]
+
+    tree_depth = format_dependency_tree(
+        "Root",
+        [("Alpha", 1), ("Beta", 2)],
+        show_depth=True,
+    )
+    assert tree_depth == ["Root", " ├── Alpha", " └── Beta (depth 2)"]
+
+    tree_empty = format_dependency_tree(
+        "Root",
+        [],
+        show_depth=True,
+        empty_label="(None)",
+    )
+    assert tree_empty == ["Root", " └── (None)"]
+
+
+def test_impact_analyzer_structural_risk_signals():
+    graph = CodeGraph()
+    core_sym = Symbol(
+        name="CoreEngine",
+        qualified_name="core.CoreEngine",
+        symbol_type=SymbolType.CLASS,
+        file_path="core.py",
+        line_start=1,
+        line_end=50,
+        complexity=12,
+        source_code="",
+    )
+    svc_a = Symbol(
+        name="ServiceA",
+        qualified_name="svc_a.ServiceA",
+        symbol_type=SymbolType.CLASS,
+        file_path="svc_a.py",
+        line_start=1,
+        line_end=20,
+        source_code="",
+    )
+    svc_b = Symbol(
+        name="ServiceB",
+        qualified_name="svc_b.ServiceB",
+        symbol_type=SymbolType.CLASS,
+        file_path="svc_b.py",
+        line_start=1,
+        line_end=20,
+        source_code="",
+    )
+    for sym in (core_sym, svc_a, svc_b):
+        graph.add_symbol(sym)
+
+    # ServiceA and ServiceB depend on CoreEngine, plus a cycle between core.py and svc_a.py
+    graph.add_edge(DependencyEdge("svc_a.ServiceA", "core.CoreEngine", EdgeType.CALLS))
+    graph.add_edge(DependencyEdge("svc_b.ServiceB", "core.CoreEngine", EdgeType.CALLS))
+    graph.add_edge(DependencyEdge("core.CoreEngine", "svc_a.ServiceA", EdgeType.CALLS))
+    graph.rebuild_file_level_graph()
+
+    analyzer = ImpactAnalyzer(graph=graph)
+    report = analyzer.analyze_change("./core.py")
+
+    assert report.target_file == "core.py"
+    assert any("centrality" in r.lower() for r in report.risk_areas)
+    assert any("circular dependency" in r.lower() for r in report.risk_areas)
+    assert any("cyclomatic complexity" in r.lower() and "12" in r for r in report.risk_areas)
+
+
+def test_impact_analyzer_repo_root_precedence_and_latin1_fallback(tmp_path):
+    # Create app.py inside tmp_path (same relative name as CWD's app.py) encoded in latin-1
+    repo_app = tmp_path / "app.py"
+    latin1_source = "# caf\xe9 billing\ndef compute_fee(amount):\n    return amount * 1.5\n"
+    repo_app.write_bytes(latin1_source.encode("latin-1"))
+
+    assert (Path.cwd() / "app.py").exists()
+
+    graph = CodeGraph()
+    graph.add_symbol(
+        Symbol(
+            name="compute_fee",
+            qualified_name="app.compute_fee",
+            symbol_type=SymbolType.FUNCTION,
+            file_path="app.py",
+            line_start=2,
+            line_end=3,
+            source_code="",
+        )
+    )
+    graph.rebuild_file_level_graph()
+
+    analyzer = ImpactAnalyzer(graph=graph, repo_root=tmp_path)
+    report = analyzer.analyze_change("./app.py")
+
+    assert report.target_file == "app.py"
+    assert any("float" in r.title.lower() or "currency" in r.title.lower() for r in report.detailed_risks)
