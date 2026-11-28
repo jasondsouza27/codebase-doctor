@@ -219,3 +219,70 @@ def test_shallow_clone_diff_error_handling(tmp_path):
     broken_mgr = RepoManager(str(broken_shallow))
     with pytest.raises(ValueError, match="shallow"):
         broken_mgr.get_changed_files()
+
+
+def test_parse_git_url_ssh_bitbucket_and_case_preservation():
+    cases = [
+        (
+            "ssh://git@github.com/owner/repo.git",
+            ParsedGitURL("ssh://git@github.com/owner/repo.git", None, None, "repo"),
+        ),
+        (
+            "bitbucket.org/owner/repo",
+            ParsedGitURL("https://bitbucket.org/owner/repo", None, None, "repo"),
+        ),
+        (
+            "https://bitbucket.org/owner/repo/src/main",
+            ParsedGitURL("https://bitbucket.org/owner/repo", "main", None, "tree"),
+        ),
+        (
+            "https://bitbucket.org/owner/repo/src/main/packages/core",
+            ParsedGitURL("https://bitbucket.org/owner/repo", "main", "packages/core", "tree"),
+        ),
+        (
+            "https://bitbucket.org/owner/repo/tree/main",
+            ParsedGitURL("https://bitbucket.org/owner/repo", "main", None, "tree"),
+        ),
+        (
+            "GitHub.com/Owner/Repo",
+            ParsedGitURL("https://github.com/Owner/Repo", None, None, "repo"),
+        ),
+        (
+            "GitHub.com/Owner/Repo/tree/FeatureBranch/SubDir",
+            ParsedGitURL("https://github.com/Owner/Repo", "FeatureBranch", "SubDir", "tree"),
+        ),
+        (
+            "Bitbucket.org/Owner/Repo",
+            ParsedGitURL("https://bitbucket.org/Owner/Repo", None, None, "repo"),
+        ),
+    ]
+
+    for url, expected in cases:
+        assert RepoManager._is_git_url(url) is True
+        assert RepoManager.parse_git_url(url) == expected
+
+
+def test_get_source_files_exclude_tests_ignores_ancestor_test_dir(tmp_path):
+    fixture_repo = tmp_path / "tests" / "fixture_repo"
+    (fixture_repo / "pkg").mkdir(parents=True)
+    (fixture_repo / "tests").mkdir(parents=True)
+    (fixture_repo / "spec").mkdir(parents=True)
+
+    (fixture_repo / "app.py").write_text("def main():\n    return 1\n", encoding="utf-8")
+    (fixture_repo / "pkg" / "helper.py").write_text("def help_fn():\n    return 2\n", encoding="utf-8")
+    (fixture_repo / "tests" / "test_app.py").write_text("def test_main():\n    assert True\n", encoding="utf-8")
+    (fixture_repo / "spec" / "helper_spec.py").write_text("def check():\n    return True\n", encoding="utf-8")
+    (fixture_repo / "test_smoke.py").write_text("def test_smoke():\n    assert True\n", encoding="utf-8")
+
+    mgr = RepoManager(str(fixture_repo))
+    non_test_rels = {mgr.get_relative_path(p) for p in mgr.get_source_files(exclude_tests=True)}
+    assert non_test_rels == {"app.py", "pkg/helper.py"}
+
+    all_rels = {mgr.get_relative_path(p) for p in mgr.get_source_files(exclude_tests=False)}
+    assert all_rels == {
+        "app.py",
+        "pkg/helper.py",
+        "tests/test_app.py",
+        "spec/helper_spec.py",
+        "test_smoke.py",
+    }

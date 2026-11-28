@@ -49,8 +49,8 @@ All high-level operations are coordinated by `CodebaseDoctor` in `codebase_docto
 
 ### Repository Ingestion & Git Diffing (`codebase_doctor/repo_manager.py`)
 
-- **URL Parsing & Scoping (`ParsedGitURL`):** Normalizes local paths and remote Git URLs, including GitHub and GitLab `/tree/<branch>/<subpath>` and `/blob/<branch>/<file>` URLs.
-  - `/tree/` URLs check out the specified branch and set `scan_root` to the validated subpath while keeping `root_path` at the repository root.
+- **URL Parsing & Scoping (`ParsedGitURL`):** Normalizes local paths and remote Git URLs (`http://`, `https://`, `git://`, `ssh://`, `git@`, schemeless `github.com/`, `gitlab.com/`, `bitbucket.org/`), including GitHub/GitLab `/tree/<branch>/<subpath>` and `/blob/<branch>/<file>` plus Bitbucket `/src/<branch>[/<subpath>]` URLs.
+  - `/tree/` (and Bitbucket `/src/` subpath) URLs check out the specified branch and set `scan_root` to the validated subpath while keeping `root_path` at the repository root.
   - `/blob/` URLs record `focus_file` to prioritize that file in Graph-RAG retrieval and UI defaults while indexing the full repository.
 - **Caching & Shallow Clones:** Clones remote repositories with `--depth 1` and `GIT_TERMINAL_PROMPT=0` into `~/.cache/codebase_doctor/repos/<slug>-<hash>` (or `CODEBASE_DOCTOR_CACHE_DIR`). Existing checkouts are reused unless `refresh=True` (`--refresh`) triggers a fetch and reset.
 - **Discovery & Hashing:** Walks `scan_root` while pruning ignored directories (`.git`, `node_modules`, `venv`, `.venv`, build/cache directories), lockfiles, minified assets (`.min.js`, `.min.css`, `.bundle.js`), and files larger than `512 KiB`. Computes SHA-256 hashes for incremental change detection (`get_incremental_changes`).
@@ -87,10 +87,10 @@ Key mechanisms:
 
 ### Static Risk Analyzer (`codebase_doctor/risk_analyzer.py`)
 
-Runs per-file static checks during indexing and impact analysis:
-- **Cross-language regex & logic checks:** Hardcoded secrets/tokens, string-formatted SQL execution, and floating-point arithmetic on financial identifiers (with comment stripping via `_strip_line_comment`).
-- **Python AST checks (`_RiskVisitor` & business-logic passes):** `pickle.loads`, `os.system`, `subprocess(..., shell=True)`, `eval`/`exec`, `yaml.load` without SafeLoader, weak PRNG (`random`), bare/swallowed `except` handlers, float arithmetic in financial functions, refund bounds checks, and status-transition exceptions.
-- **Language-specific checks:** C/C++/Arduino memory and hardware patterns (`strcpy`, `sprintf`, `gets`, `malloc`/`free`, `String` heap usage, blocking `delay()`), JS/TS (`eval`, `innerHTML`/`dangerouslySetInnerHTML`), Shell (`eval`, unquoted variables, `curl | sh`), and SQL (`DROP`/`TRUNCATE` without guards, dynamic `EXEC`).
+Runs per-file static checks during indexing and impact analysis (deduplicated by `(file_path, line_number, title)` with comment stripping via `_strip_line_comment`):
+- **Cross-language regex & logic checks:** Hardcoded secrets/tokens (`SECRET_PATTERN`), string-formatted SQL execution (`SQL_INJECTION_PATTERN`), floating-point arithmetic on financial identifiers (`_check_universal_business_risks` for non-Python code files), and per-function non-Python refund boundary checks (`_extract_non_python_refund_blocks`).
+- **Python AST checks (`_RiskVisitor` & `_check_python_business_logic_risks`):** Insecure deserialization (`pickle.load`/`pickle.loads`/`_pickle.loads`), command injection (`os.system`/`posix.system`), weak PRNG (`random.random`/`randint`/`choice`) near security identifiers, bare `except: pass` suppression, mutable default arguments (`list`/`dict`/`set`), floating-point arithmetic in financial contexts, per-function refund boundary checks, and payment status-transition exception checks (`process_payment`, `settle`, `charge` missing `FAILED`/`ERROR`).
+- **Language-specific checks:** C/C++/Arduino (`strcpy`, `strcat`, `sprintf`, `gets`, security-context `rand()`, plus `.ino`/Arduino/ESP32 blocking `delay()` >= 100 ms and `while (!Serial)`), JS/TS (`eval`/`new Function`, security-context `Math.random`, `exec`/`execSync`), Shell (`rm -rf $VAR`, `eval $...`), and SQL (plaintext `password` columns without hash/salt indicators).
 
 ### Graph-Augmented RAG & LLM Providers (`codebase_doctor/rag.py`, `codebase_doctor/llm_provider.py`)
 

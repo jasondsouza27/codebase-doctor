@@ -227,6 +227,23 @@ class TestResult:
     error_message: Optional[str] = None
     stdout: Optional[str] = None
 
+    @property
+    def skipped(self) -> bool:
+        """Returns True when this test outcome represents a skipped test."""
+        if self.passed or not self.error_message:
+            return False
+        msg = self.error_message.strip().upper()
+        return msg == "STATUS: SKIPPED" or msg == "SKIPPED" or msg.startswith("SKIPPED:")
+
+    @property
+    def status(self) -> str:
+        """Returns canonical test status label: 'PASS', 'SKIP', or 'FAIL'."""
+        if self.passed:
+            return "PASS"
+        if self.skipped:
+            return "SKIP"
+        return "FAIL"
+
     def to_dict(self) -> Dict[str, Any]:
         return {
             "test_name": self.test_name,

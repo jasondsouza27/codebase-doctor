@@ -221,6 +221,16 @@ class OfflineDoctorEngine(BaseLLMProvider):
 
     provider_name = "offline"
 
+    _SECTION_HEADER_LOOKAHEAD = (
+        r"(?=\n===[ \t]+(?:"
+        r"Repository Overview\s*==="
+        r"|(?:Symbol|Core Node):[^\n]+==="
+        r"|Detected Static Risks\s*==="
+        r"|User Question\s*==="
+        r"|Response Guidelines\s*==="
+        r")|\Z)"
+    )
+
     def is_available(self) -> Tuple[bool, str]:
         return True, "Offline Heuristic Engine Ready"
 
@@ -264,11 +274,11 @@ class OfflineDoctorEngine(BaseLLMProvider):
             "_Offline analysis (no external LLM configured) — synthesized from repository structure, AST symbols, and dependency graph._"
         )
 
-    @staticmethod
-    def _extract_user_question(raw_content: str) -> str:
+    @classmethod
+    def _extract_user_question(cls, raw_content: str) -> str:
         """Extracts only the user's question text, excluding context and response guidelines."""
         section_match = re.search(
-            r"===\s*User Question\s*===\s*(.*?)(?:\n===\s*|$)",
+            rf"===\s*User Question\s*===\s*(.*?){cls._SECTION_HEADER_LOOKAHEAD}",
             raw_content,
             flags=re.DOTALL,
         )
@@ -276,7 +286,7 @@ class OfflineDoctorEngine(BaseLLMProvider):
             return section_match.group(1).strip()
 
         line_match = re.search(
-            r"User Question:\s*(.*?)(?:\n===\s*|\nProvide a clear|\Z)",
+            r"User Question:\s*(.*?)(?=\n===[ \t]+(?:Repository Overview\s*===|(?:Symbol|Core Node):[^\n]+===|Detected Static Risks\s*===|User Question\s*===|Response Guidelines\s*===)|\nProvide a clear|\Z)",
             raw_content,
             flags=re.DOTALL,
         )
@@ -285,11 +295,11 @@ class OfflineDoctorEngine(BaseLLMProvider):
 
         return raw_content.strip()
 
-    @staticmethod
-    def _parse_overview_block(raw_content: str) -> Dict[str, Any]:
+    @classmethod
+    def _parse_overview_block(cls, raw_content: str) -> Dict[str, Any]:
         """Parses key fields from the === Repository Overview === section if present."""
         match = re.search(
-            r"===\s*Repository Overview\s*===\s*(.*?)(?:\n===\s*|\Z)",
+            rf"===\s*Repository Overview\s*===\s*(.*?){cls._SECTION_HEADER_LOOKAHEAD}",
             raw_content,
             flags=re.DOTALL,
         )
@@ -308,6 +318,10 @@ class OfflineDoctorEngine(BaseLLMProvider):
             line = raw_line.rstrip()
             stripped = line.strip()
             if not stripped:
+                continue
+
+            if mode == "readme":
+                data["readme_lines"].append(stripped)
                 continue
 
             if stripped.startswith("Repository:"):
@@ -338,18 +352,15 @@ class OfflineDoctorEngine(BaseLLMProvider):
                 data["top_symbols"].append(stripped.lstrip("- ").strip())
             elif mode == "directory":
                 data["directory_entries"].append(stripped.lstrip("- ").strip())
-            elif mode == "readme":
-                data["readme_lines"].append(stripped)
 
         return data
 
-    @staticmethod
-    def _parse_symbol_blocks(raw_content: str) -> List[Dict[str, Any]]:
+    @classmethod
+    def _parse_symbol_blocks(cls, raw_content: str) -> List[Dict[str, Any]]:
         """Parses retrieved === Symbol: ... === and === Core Node: ... === blocks."""
         blocks: List[Dict[str, Any]] = []
         pattern = re.compile(
-            r"===\s*(?:Symbol|Core Node):\s+(.+?)\s+\(([^)]+)\)\s+in\s+(.+?)\s*===\s*(.*?)"
-            r"(?=\n===\s*(?:Symbol:|Core Node:|Detected Static Risks|User Question|Response Guidelines|Repository Overview)|\Z)",
+            rf"===\s*(?:Symbol|Core Node):\s+(.+?)\s+\(([^)]+)\)\s+in\s+(.+?)\s*===\s*(.*?){cls._SECTION_HEADER_LOOKAHEAD}",
             flags=re.DOTALL,
         )
         for m in pattern.finditer(raw_content):
@@ -401,14 +412,14 @@ class OfflineDoctorEngine(BaseLLMProvider):
             )
         return blocks
 
-    @staticmethod
-    def _parse_static_risks(raw_content: str, symbol_blocks: List[Dict[str, Any]]) -> List[str]:
+    @classmethod
+    def _parse_static_risks(cls, raw_content: str, symbol_blocks: List[Dict[str, Any]]) -> List[str]:
         """Extracts deduplicated static risk lines from context sections."""
         risks: List[str] = []
         seen = set()
 
         section_m = re.search(
-            r"===\s*Detected Static Risks\s*===\s*(.*?)(?:\n===\s*|\Z)",
+            rf"===\s*Detected Static Risks\s*===\s*(.*?){cls._SECTION_HEADER_LOOKAHEAD}",
             raw_content,
             flags=re.DOTALL,
         )
@@ -430,15 +441,76 @@ class OfflineDoctorEngine(BaseLLMProvider):
         return risks
 
     @staticmethod
-    def _summarize_readme(readme_lines: List[str]) -> str:
-        """Condenses README lines into a readable short summary without raw markdown clutter."""
+    def _strip_html_tags_outside_code(text: str) -> str:
+        """Removes HTML tags and comments outside inline backtick code spans."""
+        parts = re.split(r"(`+[^`]*`+)", text)
+        cleaned_parts: List[str] = []
+        for idx, part in enumerate(parts):
+            if idx % 2 == 1:
+                cleaned_parts.append(part)
+            else:
+                no_comments = re.sub(r"<!--.*?-->", " ", part)
+                cleaned_parts.append(re.sub(r"</?[a-zA-Z][^>]*>", " ", no_comments))
+        return "".join(cleaned_parts)
+
+    @classmethod
+    def _summarize_readme(cls, readme_lines: List[str]) -> str:
+        """Condenses README lines into a readable short summary without raw markdown or HTML clutter."""
         if not readme_lines:
             return ""
         meaningful: List[str] = []
+        in_code_fence = False
+        in_html_comment = False
+        in_multiline_tag = False
+
         for line in readme_lines:
-            cleaned = line.lstrip("#").strip()
-            if not cleaned or cleaned.startswith(("![", "[![", "---", "===", "```")):
+            raw = line.strip()
+            if not raw:
                 continue
+
+            if raw.startswith(("```", "~~~")):
+                in_code_fence = not in_code_fence
+                continue
+            if in_code_fence:
+                continue
+
+            if in_html_comment:
+                if "-->" in raw:
+                    in_html_comment = False
+                    raw = raw.split("-->", 1)[1].strip()
+                else:
+                    continue
+            if "<!--" in raw:
+                if "-->" not in raw:
+                    in_html_comment = True
+                    raw = raw.split("<!--", 1)[0].strip()
+                    if not raw:
+                        continue
+
+            if in_multiline_tag:
+                if ">" in raw:
+                    in_multiline_tag = False
+                    raw = raw.split(">", 1)[1].strip()
+                else:
+                    continue
+
+            if re.match(r"^<[a-zA-Z][^>]*$", raw):
+                in_multiline_tag = True
+                continue
+
+            if raw.startswith(("![", "[![")) or re.match(r"^\[[^\]]+\]:\s+\S+", raw):
+                continue
+            if raw.startswith("..") or re.match(r"^:[a-zA-Z0-9_-]+:\s*", raw):
+                continue
+
+            cleaned = cls._strip_html_tags_outside_code(raw)
+            cleaned = cleaned.lstrip("#").strip()
+            cleaned = " ".join(cleaned.split())
+            if not cleaned or cleaned.startswith(("![", "[![")):
+                continue
+            if re.fullmatch(r"[-=*~_^`]{3,}", cleaned):
+                continue
+
             meaningful.append(cleaned)
             if len(" ".join(meaningful)) >= 360 or len(meaningful) >= 4:
                 break

@@ -705,6 +705,16 @@ class GraphVisualizer:
             show_legend=False,
         )
 
+    @staticmethod
+    def _safe_script_json(data: Any) -> str:
+        """Serializes data to JSON with <, >, and & escaped for safe inline <script> embedding."""
+        return (
+            json.dumps(data)
+            .replace("<", "\\u003c")
+            .replace(">", "\\u003e")
+            .replace("&", "\\u0026")
+        )
+
     @classmethod
     def _render_vis_canvas(
         cls,
@@ -715,8 +725,8 @@ class GraphVisualizer:
         show_legend: bool = True,
     ) -> str:
         """Assembles standalone light-neutral HTML document with vis-network canvas and O(1) lookup controls."""
-        nodes_json = json.dumps(nodes)
-        edges_json = json.dumps(edges)
+        nodes_json = cls._safe_script_json(nodes)
+        edges_json = cls._safe_script_json(edges)
 
         legend_html = ""
         if show_legend:

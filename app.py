@@ -111,6 +111,36 @@ def _default_engine_index() -> int:
     return 0
 
 
+_REPO_SCOPED_STATE_KEYS: Tuple[str, ...] = (
+    "single_impact_report",
+    "single_impact_file",
+    "single_impact_repo",
+    "single_test_execution",
+    "single_saved_path",
+    "changeset_report",
+    "changeset_exec",
+    "changeset_base",
+    "changeset_repo",
+    "diff_sim_files",
+    "sim_files_selected",
+    "export_bundle",
+    "last_inc_scan",
+    "session_rags",
+    "impact_lang_filter",
+    "impact_target_file",
+    "export_target_select",
+    "risk_filter_severity",
+    "risk_filter_category",
+)
+
+
+def _clear_repo_scoped_state() -> None:
+    """Clears repo-scoped analysis, diff, sync, export, and widget filter state."""
+    for state_key in _REPO_SCOPED_STATE_KEYS:
+        st.session_state.pop(state_key, None)
+    st.session_state["sync_count"] = 0
+
+
 def _set_repo_input(value: str) -> None:
     """Callback to update the sidebar repository text box cleanly."""
     st.session_state["repo_input"] = value
@@ -279,7 +309,7 @@ if "sync_count" not in st.session_state:
 repo_input = st.sidebar.text_input(
     "Repository Path or Git URL",
     key="repo_input",
-    help="Enter a local path or GitHub/GitLab URL (including /tree/<branch>/<subpath> or /blob/<branch>/<file>).",
+    help="Enter a local path or GitHub/GitLab/Bitbucket URL (including /tree/..., /blob/..., /src/..., or ssh://...).",
 ).strip()
 
 preset_col1, preset_col2 = st.sidebar.columns(2)
@@ -297,17 +327,7 @@ with ctrl_col2:
 if refresh_clicked and repo_input:
     nonces = st.session_state["refresh_nonces"]
     nonces[repo_input] = nonces.get(repo_input, 0) + 1
-    for state_key in (
-        "single_impact_report",
-        "single_impact_file",
-        "single_test_execution",
-        "single_saved_path",
-        "changeset_report",
-        "changeset_exec",
-        "export_bundle",
-        "session_rags",
-    ):
-        st.session_state.pop(state_key, None)
+    _clear_repo_scoped_state()
 
 active_llm = _resolve_sidebar_llm()
 
@@ -325,6 +345,17 @@ except Exception as exc:
     st.error(f"Failed to load repository '{repo_input}': {exc}")
     st.info("Verify the local path or Git URL, branch name, subpath, and Git/network access.")
     st.stop()
+
+current_repo_signature = (
+    repo_input,
+    str(doctor.scan_root),
+    str(doctor.repo_manager.focus_file or ""),
+    refresh_nonce,
+)
+previous_repo_signature = st.session_state.get("active_repo_signature")
+if previous_repo_signature is not None and previous_repo_signature != current_repo_signature:
+    _clear_repo_scoped_state()
+st.session_state["active_repo_signature"] = current_repo_signature
 
 with st.sidebar.expander("Repository Status & Sync", expanded=False):
     st.caption(f"Root: `{doctor.repo_root}`")
@@ -594,6 +625,7 @@ with tab_impact:
                 report = doctor.analyze_change(selected_file)
                 st.session_state["single_impact_report"] = report
                 st.session_state["single_impact_file"] = selected_file
+                st.session_state["single_impact_repo"] = current_repo_signature
                 st.session_state.pop("single_saved_path", None)
                 if auto_run:
                     test_execution, _ = doctor.generate_and_run_tests(report, save_to_repo=False)
@@ -601,7 +633,11 @@ with tab_impact:
                 else:
                     st.session_state["single_test_execution"] = None
 
-    if "single_impact_report" in st.session_state and selected_file == st.session_state.get("single_impact_file"):
+    if (
+        "single_impact_report" in st.session_state
+        and selected_file == st.session_state.get("single_impact_file")
+        and st.session_state.get("single_impact_repo") == current_repo_signature
+    ):
         report = st.session_state["single_impact_report"]
         test_execution = st.session_state.get("single_test_execution")
 
@@ -657,7 +693,7 @@ with tab_impact:
                 test_table = [
                     {
                         "Test Function": res.test_name,
-                        "Status": "PASS" if res.passed else "FAIL",
+                        "Status": "PASS" if res.passed else ("SKIPPED" if res.skipped else "FAIL"),
                         "Duration": f"{res.duration_sec}s",
                         "Message": res.error_message or "-",
                     }
@@ -701,6 +737,7 @@ with tab_diff:
             "Select Modified Files in Simulated Changeset",
             options=all_repo_files,
             default=[f for f in default_sim if f in all_repo_files],
+            key="diff_sim_files",
             help="Select two or more files to compute their aggregated blast radius.",
         )
 
@@ -729,12 +766,13 @@ with tab_diff:
 
                     st.session_state["changeset_report"] = cs_report
                     st.session_state["changeset_exec"] = cs_exec
+                    st.session_state["changeset_repo"] = current_repo_signature
                 except ValueError as err:
                     st.error(f"Git Diff Error: {err}")
                 except Exception as ex:
                     st.error(f"Analysis Error: {ex}")
 
-    if "changeset_report" in st.session_state:
+    if "changeset_report" in st.session_state and st.session_state.get("changeset_repo") == current_repo_signature:
         cs_report = st.session_state["changeset_report"]
         cs_exec = st.session_state.get("changeset_exec")
         cs_base = st.session_state.get("changeset_base")
@@ -787,12 +825,13 @@ with tab_diff:
                     st.markdown("### Automated Pytest Results")
                     status_color = "green" if cs_exec.failed == 0 else "red"
                     st.markdown(
-                        f"**Status:** :{status_color}[{cs_exec.passed}/{cs_exec.total} Passed] in `{cs_exec.duration_sec}s`"
+                        f"**Status:** :{status_color}[{cs_exec.passed}/{cs_exec.total} Passed] "
+                        f"({cs_exec.skipped} skipped) in `{cs_exec.duration_sec}s`"
                     )
                     test_table = [
                         {
                             "Test Function": res.test_name,
-                            "Status": "PASS" if res.passed else "FAIL",
+                            "Status": "PASS" if res.passed else ("SKIPPED" if res.skipped else "FAIL"),
                             "Duration": f"{res.duration_sec}s",
                             "Message": res.error_message or "-",
                         }

@@ -115,7 +115,16 @@ class RepoManager:
 
     DEFAULT_EXTENSIONS: Set[str] = set(LANGUAGE_MAP.keys())
     SPECIAL_FILENAMES: Set[str] = {"dockerfile", "makefile", "cmakelists.txt", "jenkinsfile"}
-    GIT_URL_PREFIXES: Tuple[str, ...] = ("http://", "https://", "git@", "git://", "github.com/", "gitlab.com/")
+    GIT_URL_PREFIXES: Tuple[str, ...] = (
+        "http://",
+        "https://",
+        "git://",
+        "ssh://",
+        "git@",
+        "github.com/",
+        "gitlab.com/",
+        "bitbucket.org/",
+    )
     README_FILENAMES: Tuple[str, ...] = ("readme.md", "readme.rst", "readme.txt", "readme")
 
     def __init__(
@@ -180,17 +189,29 @@ class RepoManager:
     @classmethod
     def _is_git_url(cls, value: str) -> bool:
         """Returns True if value looks like a remote Git URL."""
-        return any(value.startswith(prefix) for prefix in cls.GIT_URL_PREFIXES) or value.endswith(".git")
+        cleaned = (value or "").strip()
+        lowered = cleaned.lower()
+        return any(lowered.startswith(prefix) for prefix in cls.GIT_URL_PREFIXES) or lowered.endswith(".git")
 
     @classmethod
     def parse_git_url(cls, url: str) -> ParsedGitURL:
-        """Parses GitHub/GitLab web URLs and standard Git URLs into a canonical ParsedGitURL."""
+        """Parses GitHub/GitLab/Bitbucket web URLs and standard Git URLs into a canonical ParsedGitURL."""
         raw = str(url).strip()
-        if raw.startswith(("github.com/", "gitlab.com/")):
+        raw_lower = raw.lower()
+        if raw_lower.startswith(("github.com/", "gitlab.com/", "bitbucket.org/")):
             raw = f"https://{raw}"
+            raw_lower = raw.lower()
 
-        if raw.startswith(("git@", "git://")):
+        if raw_lower.startswith("git@"):
             return ParsedGitURL(canonical_url=raw.rstrip("/"), branch=None, subpath=None, url_kind="repo")
+        if raw_lower.startswith(("git://", "ssh://")):
+            scheme, rest = raw.split("://", 1)
+            return ParsedGitURL(
+                canonical_url=f"{scheme.lower()}://{rest.rstrip('/')}",
+                branch=None,
+                subpath=None,
+                url_kind="repo",
+            )
 
         parsed = urlparse(raw)
         if not parsed.scheme or not parsed.netloc:
@@ -198,17 +219,31 @@ class RepoManager:
 
         host = parsed.netloc.lower()
         segments = [seg for seg in parsed.path.split("/") if seg]
-        base_origin = f"{parsed.scheme}://{parsed.netloc}"
+        base_origin = f"{parsed.scheme.lower()}://{host}"
 
         def _strip_dot_git(name: str) -> str:
-            return name[:-4] if name.endswith(".git") else name
+            return name[:-4] if name.lower().endswith(".git") else name
 
         if (host == "github.com" or host.endswith(".github.com")) and len(segments) >= 2:
             owner = segments[0]
             repo = _strip_dot_git(segments[1])
             canonical = f"{base_origin}/{owner}/{repo}"
-            if len(segments) >= 4 and segments[2] in ("tree", "blob"):
-                url_kind = segments[2]
+            if len(segments) >= 4 and segments[2].lower() in ("tree", "blob"):
+                url_kind = segments[2].lower()
+                branch = segments[3]
+                subpath = posixpath.normpath("/".join(segments[4:])) if len(segments) > 4 else None
+                if subpath == ".":
+                    subpath = None
+                return ParsedGitURL(canonical_url=canonical, branch=branch, subpath=subpath, url_kind=url_kind)
+            return ParsedGitURL(canonical_url=canonical, branch=None, subpath=None, url_kind="repo")
+
+        if (host == "bitbucket.org" or host.endswith(".bitbucket.org")) and len(segments) >= 2:
+            owner = segments[0]
+            repo = _strip_dot_git(segments[1])
+            canonical = f"{base_origin}/{owner}/{repo}"
+            if len(segments) >= 4 and segments[2].lower() in ("src", "tree", "blob"):
+                seg_kind = segments[2].lower()
+                url_kind = "blob" if seg_kind == "blob" else "tree"
                 branch = segments[3]
                 subpath = posixpath.normpath("/".join(segments[4:])) if len(segments) > 4 else None
                 if subpath == ".":
@@ -219,11 +254,11 @@ class RepoManager:
         if "gitlab" in host and len(segments) >= 2:
             if "-" in segments:
                 dash_idx = segments.index("-")
-                if dash_idx >= 2 and dash_idx + 2 < len(segments) and segments[dash_idx + 1] in ("tree", "blob"):
+                if dash_idx >= 2 and dash_idx + 2 < len(segments) and segments[dash_idx + 1].lower() in ("tree", "blob"):
                     repo_parts = list(segments[:dash_idx])
                     repo_parts[-1] = _strip_dot_git(repo_parts[-1])
                     canonical = f"{base_origin}/{'/'.join(repo_parts)}"
-                    url_kind = segments[dash_idx + 1]
+                    url_kind = segments[dash_idx + 1].lower()
                     branch = segments[dash_idx + 2]
                     subpath = (
                         posixpath.normpath("/".join(segments[dash_idx + 3 :]))
@@ -419,8 +454,13 @@ class RepoManager:
                 )
                 if not is_supported or self._is_oversized_file(file_path):
                     continue
-                if exclude_tests and self.is_test_file(file_path):
-                    continue
+                if exclude_tests:
+                    try:
+                        rel_for_test_check: Union[Path, str] = file_path.relative_to(self.scan_root)
+                    except ValueError:
+                        rel_for_test_check = self.get_relative_path(file_path)
+                    if self.is_test_file(rel_for_test_check):
+                        continue
                 if language:
                     file_lang = self.detect_language(str(file_path)).lower()
                     if file_lang != language.lower():

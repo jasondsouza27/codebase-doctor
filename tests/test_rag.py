@@ -501,3 +501,56 @@ def test_rag_file_targeted_risk_query_excludes_unrelated_repo_risks(tmp_path):
     repo_wide_res = rag.answer_query("What are the highest risks in this repository?")
     assert "Command Injection" in repo_wide_res["context_block"]
     assert "Command Injection" in repo_wide_res["answer"]
+
+
+def test_offline_rag_handles_setext_heading_and_html_banner_in_readme(tmp_path):
+    """OfflineDoctorEngine must not truncate at Setext ====== headings and must strip HTML README banners."""
+    # 1. HTML-heavy README header like MarkupSafe
+    html_repo = tmp_path / "html_readme_repo"
+    html_repo.mkdir()
+    (html_repo / "README.md").write_text(
+        '<div align="center"><img src="https://example.com/logo.svg" alt="" height="150"></div>\n\n'
+        "<!-- Banner comment -->\n"
+        "[![CI](https://img.shields.io/badge/ci-pass-green)](https://ci.example.com)\n\n"
+        "# MarkupSafe\n\n"
+        "MarkupSafe implements a text object that escapes `<script>` characters safely for HTML and XML.\n",
+        encoding="utf-8",
+    )
+    (html_repo / "escaping.py").write_text(
+        "def escape(text: str) -> str:\n"
+        "    \"\"\"Escapes special XML/HTML characters.\"\"\"\n"
+        "    return text.replace('<', '&lt;')\n",
+        encoding="utf-8",
+    )
+
+    mgr1, graph1, risks1 = _index_repo(html_repo)
+    rag1 = GraphRAG(graph1, llm=OfflineDoctorEngine(), repo_manager=mgr1, risks_by_file=risks1)
+    res1 = rag1.answer_query("What does this repository do?")
+
+    assert "<div" not in res1["answer"]
+    assert "<img" not in res1["answer"]
+    assert "<!--" not in res1["answer"]
+    assert "[![CI]" not in res1["answer"]
+    assert "MarkupSafe implements a text object that escapes" in res1["answer"]
+    assert "`<script>`" in res1["answer"]
+
+    # 2. Setext ====== heading inside README Excerpt must not truncate overview parsing
+    setext_repo = tmp_path / "setext_readme_repo"
+    setext_repo.mkdir()
+    (setext_repo / "README.md").write_text(
+        "MarkupSafe\n"
+        "==========\n\n"
+        "Escapes untrusted text safely for templates and XML output.\n",
+        encoding="utf-8",
+    )
+    (setext_repo / "core.py").write_text(
+        "def render_safe(val: str) -> str:\n    return val\n",
+        encoding="utf-8",
+    )
+
+    mgr2, graph2, risks2 = _index_repo(setext_repo)
+    rag2 = GraphRAG(graph2, llm=OfflineDoctorEngine(), repo_manager=mgr2, risks_by_file=risks2)
+    res2 = rag2.answer_query("What does this repository do?")
+
+    assert "Escapes untrusted text safely for templates and XML output." in res2["answer"]
+    assert "====" not in res2["answer"]

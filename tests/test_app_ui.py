@@ -337,3 +337,87 @@ def test_streamlit_app_surfaces_load_errors_and_keeps_tests_ephemeral(monkeypatc
     assert not at.exception
     assert len(at.error) >= 1
     assert "nonexistent_local_repo_xyz_12345" in at.error[0].value
+
+
+def test_streamlit_app_clears_stale_state_on_repo_switch_and_renders_skipped_tests(monkeypatch, tmp_path):
+    for env_var in ("GROQ_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENAI_API_KEY"):
+        monkeypatch.delenv(env_var, raising=False)
+
+    st.cache_resource.clear()
+    at = AppTest.from_file(APP_PATH, default_timeout=25).run()
+    assert not at.exception
+
+    # 1. Populate chat, Incremental Sync, Change Impact, Simulated Changeset, and Export Reports on demo_repo
+    at.chat_input[0].set_value("What does this repository do?").run()
+    assert len(at.chat_message) == 2
+
+    sync_btns = [b for b in at.sidebar.button if "Incremental Sync" in b.label]
+    assert sync_btns
+    sync_btns[0].click().run()
+    assert "last_inc_scan" in at.session_state
+
+    diagnose_btns = [b for b in at.button if "Diagnose Change Impact" in b.label]
+    assert diagnose_btns
+    diagnose_btns[0].click().run()
+    assert "single_impact_report" in at.session_state
+    overlapping_file = at.session_state["single_impact_file"]
+
+    diff_btns = [b for b in at.button if "Analyze Simulated Changeset" in b.label]
+    assert diff_btns
+    diff_btns[0].click().run()
+    assert "changeset_report" in at.session_state
+
+    export_btns = [b for b in at.button if "Generate Export Reports" in b.label]
+    assert export_btns
+    export_btns[0].click().run()
+    assert "export_bundle" in at.session_state
+    assert len(at.download_button) >= 2
+
+    # 2. Switch repo_input to a separate temporary repository containing overlapping filename + skipped test target
+    repo_b = tmp_path / "repo_b"
+    repo_b.mkdir()
+    overlap_path = repo_b / overlapping_file
+    overlap_path.parent.mkdir(parents=True, exist_ok=True)
+    overlap_path.write_text("def beta_overlap():\n    return 'beta'\n", encoding="utf-8")
+    (repo_b / "app.py").write_text("def beta_main():\n    return 2\n", encoding="utf-8")
+    (repo_b / "ext_dep.py").write_text(
+        "import nonexistent_third_party_pkg_ui_xyz\n\n"
+        "def fetch_data():\n"
+        "    return nonexistent_third_party_pkg_ui_xyz.fetch()\n",
+        encoding="utf-8",
+    )
+
+    repo_inputs = [ti for ti in at.sidebar.text_input if "Repository" in ti.label]
+    assert repo_inputs
+    repo_inputs[0].input(str(repo_b)).run()
+    assert not at.exception
+
+    # Stale analysis, changeset, incremental sync, export, and repo A chat messages must all be cleared
+    assert "single_impact_report" not in at.session_state
+    assert "single_impact_file" not in at.session_state
+    assert "changeset_report" not in at.session_state
+    assert "changeset_exec" not in at.session_state
+    assert "last_inc_scan" not in at.session_state
+    assert "export_bundle" not in at.session_state
+    assert len(at.chat_message) == 0
+
+    # 3. Diagnose ext_dep.py in repo_b -> skipped generated test displays SKIPPED, not FAIL
+    target_boxes = [sb for sb in at.selectbox if sb.label == "Target File"]
+    assert target_boxes
+    target_boxes[0].select("ext_dep.py").run()
+    assert not at.exception
+
+    diagnose_btns = [b for b in at.button if "Diagnose Change Impact" in b.label]
+    diagnose_btns[0].click().run()
+    assert not at.exception
+
+    exec_res = at.session_state["single_test_execution"]
+    assert exec_res is not None
+    assert exec_res.skipped > 0
+    assert exec_res.failed == 0
+
+    status_dfs = [df.value for df in at.dataframe if "Status" in df.value.columns]
+    assert status_dfs
+    statuses = set(status_dfs[0]["Status"].tolist())
+    assert "SKIPPED" in statuses
+    assert "FAIL" not in statuses

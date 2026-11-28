@@ -110,3 +110,60 @@ def test_visualizer_empty_report():
     html_out = GraphVisualizer.generate_impact_graph_html(doctor.graph, empty_report, height=500)
     assert "<!DOCTYPE html>" in html_out
     assert "No Components in Graph" in html_out or "No modified or impacted" in html_out
+
+
+def test_visualizer_escapes_script_breakout_in_json():
+    import json
+    import re
+    from codebase_doctor.graph import CodeGraph
+
+    payload = "</script><script>alert(1)</script>"
+    graph = CodeGraph()
+    sym = Symbol(
+        name=f"fn_{payload}",
+        qualified_name=f"mod.fn_{payload}",
+        symbol_type=SymbolType.FUNCTION,
+        file_path=f"src/{payload}.py",
+        line_start=1,
+        line_end=5,
+        source_code="",
+    )
+    graph.add_symbol(sym)
+    graph.rebuild_file_level_graph()
+
+    report = ImpactReport(
+        target_file=sym.file_path,
+        target_symbols=[sym.qualified_name],
+        affected_components=[
+            ImpactNode(
+                symbol_name=f"Comp_{payload}",
+                file_path=f"dep/{payload}.py",
+                symbol_type=SymbolType.FUNCTION,
+                depth=1,
+            )
+        ],
+        affected_files=[f"dep/{payload}.py"],
+        blast_radius_score=25.0,
+        risk_areas=[f"Risk {payload}"],
+        suggested_tests=["test_safe"],
+    )
+
+    impact_html = GraphVisualizer.generate_impact_graph_html(graph, report, height=500)
+    arch_html = GraphVisualizer.generate_architecture_graph_html(graph, height=500)
+
+    for html_out in (impact_html, arch_html):
+        assert "</script><script>alert(1)</script>" not in html_out
+        assert "<script>alert(1)</script>" not in html_out
+
+        # Extract the inline data script block and ensure no </script> breaks it prematurely
+        script_blocks = re.findall(r"<script[^>]*>(.*?)</script>", html_out, flags=re.DOTALL | re.IGNORECASE)
+        data_block = next((blk for blk in script_blocks if "var rawNodes =" in blk), None)
+        assert data_block is not None
+        assert "</script" not in data_block.lower()
+
+        m_nodes = re.search(r"var rawNodes = (\[.*?\]);", data_block)
+        m_edges = re.search(r"var rawEdges = (\[.*?\]);", data_block)
+        assert m_nodes is not None and m_edges is not None
+        parsed_nodes = json.loads(m_nodes.group(1))
+        json.loads(m_edges.group(1))
+        assert any(payload in n["id"] for n in parsed_nodes)

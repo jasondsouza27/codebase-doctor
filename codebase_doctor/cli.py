@@ -53,7 +53,9 @@ def clone(url: str, target: Optional[str], refresh: bool) -> None:
 @click.option("--refresh", is_flag=True, default=False, help="Force refresh of cached remote repository")
 def scan(repo: str, incremental: bool, refresh: bool) -> None:
     """Parses codebase and prints architecture and graph statistics."""
-    if any(str(repo).startswith(p) for p in ("http://", "https://", "git@", "github.com/", "gitlab.com/")):
+    from codebase_doctor.repo_manager import RepoManager
+
+    if RepoManager._is_git_url(str(repo)):
         console.print(f"[bold yellow]Preparing remote repository:[/] {repo}")
     scan_mode = "Incremental" if incremental else "Full"
     console.print(f"[bold cyan]{scan_mode} scanning codebase at:[/] {repo}")

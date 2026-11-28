@@ -41,15 +41,24 @@ class ReportGenerator:
 
     def _print_test_table(self, test_execution: TestSuiteExecution) -> None:
         self.console.print("\n[bold magenta]Automated Test Execution Results:[/bold magenta]")
+        skipped_note = f", {test_execution.skipped} Skipped" if test_execution.skipped else ""
         table = Table(
-            title=f"Pytest Execution: {test_execution.passed}/{test_execution.total} Passed ({test_execution.duration_sec}s)"
+            title=(
+                f"Pytest Execution: {test_execution.passed}/{test_execution.total} Passed"
+                f"{skipped_note} ({test_execution.duration_sec}s)"
+            )
         )
         table.add_column("Test Case", style="cyan")
         table.add_column("Status", style="bold")
         table.add_column("Message", style="dim")
 
         for res in test_execution.results:
-            status_str = "[green]PASSED[/green]" if res.passed else "[red]FAILED[/red]"
+            if res.passed:
+                status_str = "[green]PASSED[/green]"
+            elif res.skipped:
+                status_str = "[yellow]SKIPPED[/yellow]"
+            else:
+                status_str = "[red]FAILED[/red]"
             table.add_row(res.test_name, status_str, res.error_message or "OK")
 
         self.console.print(table)
@@ -129,14 +138,15 @@ class ReportGenerator:
         if test_execution:
             lines.append("")
             lines.append("## Automated Test Execution Results")
+            skip_part = f" | **Skipped**: `{test_execution.skipped}`" if test_execution.skipped else ""
             lines.append(
-                f"**Passed**: `{test_execution.passed}/{test_execution.total}` | **Duration**: `{test_execution.duration_sec}s`"
+                f"**Passed**: `{test_execution.passed}/{test_execution.total}`{skip_part} | **Duration**: `{test_execution.duration_sec}s`"
             )
             lines.append("")
             lines.append("| Test Function | Status | Error |")
             lines.append("| :--- | :--- | :--- |")
             for res in test_execution.results:
-                status = "PASS" if res.passed else "FAIL"
+                status = "PASS" if res.passed else ("SKIPPED" if res.skipped else "FAIL")
                 lines.append(f"| `{res.test_name}` | {status} | {res.error_message or '-'} |")
 
         return "\n".join(lines)
@@ -200,15 +210,16 @@ class ReportGenerator:
                 (
                     "<tr>"
                     f"<td><code>{html.escape(r.test_name, quote=True)}</code></td>"
-                    f"<td class='{'pass' if r.passed else 'fail'}'>{'PASS' if r.passed else 'FAIL'}</td>"
+                    f"<td class='{'pass' if r.passed else ('skip' if r.skipped else 'fail')}'>{'PASS' if r.passed else ('SKIPPED' if r.skipped else 'FAIL')}</td>"
                     f"<td>{html.escape(r.error_message or 'OK', quote=True)}</td>"
                     "</tr>"
                 )
                 for r in test_execution.results
             )
+            skip_summary = f", {test_execution.skipped} Skipped" if test_execution.skipped else ""
             test_table_html = f"""
     <section class="card">
-        <h3>Automated Test Results ({test_execution.passed}/{test_execution.total} Passed in {test_execution.duration_sec}s)</h3>
+        <h3>Automated Test Results ({test_execution.passed}/{test_execution.total} Passed{skip_summary} in {test_execution.duration_sec}s)</h3>
         <table>
             <thead><tr><th>Test</th><th>Status</th><th>Details</th></tr></thead>
             <tbody>{rows}</tbody>
@@ -279,6 +290,7 @@ class ReportGenerator:
         th, td {{ padding: 0.6rem 0.75rem; text-align: left; border-bottom: 1px solid #e2e8f0; }}
         th {{ background: #f8fafc; color: #475569; font-weight: 600; }}
         .pass {{ color: #15803d; font-weight: 600; }}
+        .skip {{ color: #b45309; font-weight: 600; }}
         .fail {{ color: #b91c1c; font-weight: 600; }}
         .footer {{ margin-top: 1.5rem; font-size: 0.8rem; color: #64748b; text-align: center; }}
     </style>
@@ -410,8 +422,19 @@ class ReportGenerator:
         test_summary = "Not Run"
         test_status = "Manual"
         if test_execution:
-            test_summary = f"{test_execution.passed}/{test_execution.total} Passed ({test_execution.duration_sec}s)"
-            test_status = "PASS" if test_execution.failed == 0 else f"FAIL ({test_execution.failed})"
+            if test_execution.skipped:
+                test_summary = (
+                    f"{test_execution.passed}/{test_execution.total} Passed, "
+                    f"{test_execution.skipped} Skipped ({test_execution.duration_sec}s)"
+                )
+            else:
+                test_summary = f"{test_execution.passed}/{test_execution.total} Passed ({test_execution.duration_sec}s)"
+            if test_execution.failed > 0:
+                test_status = f"FAIL ({test_execution.failed})"
+            elif test_execution.passed == 0 and test_execution.skipped > 0:
+                test_status = f"SKIPPED ({test_execution.skipped})"
+            else:
+                test_status = "PASS"
 
         lines = [
             "# AI Codebase Doctor - PR Blast Radius Assessment",
@@ -484,16 +507,17 @@ class ReportGenerator:
             lines.append(f"- [ ] `{t}`")
 
         if test_execution:
+            skip_part = f", {test_execution.skipped} Skipped" if test_execution.skipped else ""
             lines.extend([
                 "",
                 "## Automated Test Execution Results",
-                f"**Result**: `{test_execution.passed}/{test_execution.total} Passed` in `{test_execution.duration_sec}s`",
+                f"**Result**: `{test_execution.passed}/{test_execution.total} Passed{skip_part}` in `{test_execution.duration_sec}s`",
                 "",
                 "| Test Function | Status | Error Details |",
                 "| :--- | :--- | :--- |",
             ])
             for res in test_execution.results:
-                status = "PASS" if res.passed else "FAIL"
+                status = "PASS" if res.passed else ("SKIPPED" if res.skipped else "FAIL")
                 lines.append(f"| `{res.test_name}` | {status} | {res.error_message or '-'} |")
 
         lines.extend([
