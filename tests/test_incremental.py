@@ -201,3 +201,41 @@ def test_doctor_incremental_workflow(tmp_path):
     assert stats5["changed"] is True
     assert stats5["deleted"] == 1
     assert "extra.helper" not in doctor.graph.symbols_by_name
+
+
+def test_doctor_incremental_updates_risks_prunes_orphans_and_invalidates_rag(tmp_path):
+    """Incremental scan updates cached risks_by_file, prunes orphan graph nodes, and invalidates GraphRAG cache."""
+    file_a = tmp_path / "core.py"
+    file_b = tmp_path / "risky.py"
+    file_a.write_text("def core_fn():\n    return 1\n", encoding="utf-8")
+    file_b.write_text(
+        "import os\n\n"
+        "def risky_fn(cmd: str):\n"
+        "    os.system(cmd)\n"
+        "    return orphan_external_target()\n",
+        encoding="utf-8",
+    )
+
+    doctor = CodebaseDoctor(repo_path=str(tmp_path))
+    doctor.scan()
+
+    assert "risky.py" in doctor.risks_by_file
+    assert any("os.system" in r.title for r in doctor.get_all_risks())
+    assert doctor.graph.graph.has_node("orphan_external_target")
+
+    # Prime GraphRAG overview cache
+    res1 = doctor.ask("What does this repository do?")
+    assert "risky.py" in res1["context_block"]
+
+    # Delete risky.py and run incremental scan
+    file_b.unlink()
+    stats = doctor.scan(incremental=True)
+    assert stats["deleted"] == 1
+    assert "risky.py" not in doctor.risks_by_file
+    assert doctor.get_all_risks() == []
+    assert not doctor.graph.graph.has_node("orphan_external_target")
+    assert doctor.rag._repo_context_cache is None
+
+    res2 = doctor.ask("What does this repository do?")
+    assert "risky.py" not in res2["context_block"]
+

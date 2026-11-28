@@ -199,11 +199,35 @@ def test_polyglot_test_generation_and_execution(tmp_path):
     report = doctor.analyze_change("esp32/serial_bridge.ino")
     execution, test_path = doctor.generate_and_run_tests(report, output_dir=tmp_path)
 
+    assert test_path.parent == tmp_path
+    assert test_path.exists()
+    generated_src = test_path.read_text(encoding="utf-8")
+    assert "setup" in generated_src
+    assert "loop" in generated_src
+    assert "readSensor" in generated_src
     assert execution.total > 0
     assert execution.passed >= 1
     assert execution.failed == 0
     assert execution.pass_rate == 100.0
-    assert test_path.exists()
+
+
+def test_polyglot_json_syntax_validation_in_generated_tests(tmp_path):
+    """Polyglot test generator validates JSON syntax and declared keys without empty stub duplicates."""
+    repo_dir = tmp_path / "cfg_repo"
+    repo_dir.mkdir()
+    (repo_dir / "settings.json").write_text('{"service_port": 8080, "feature_flag": true}\n', encoding="utf-8")
+
+    doctor = CodebaseDoctor(repo_path=str(repo_dir))
+    doctor.scan()
+    report = doctor.analyze_change("settings.json")
+
+    execution, test_path = doctor.generate_and_run_tests(report)
+    assert not test_path.resolve().is_relative_to(repo_dir.resolve())
+    code = test_path.read_text(encoding="utf-8")
+    assert "json.loads" in code
+    assert execution.total > 0
+    assert execution.passed >= 1
+    assert execution.failed == 0
 
 
 def test_polyglot_doctor_scan_and_graph_statistics():
