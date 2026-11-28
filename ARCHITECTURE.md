@@ -1,145 +1,114 @@
-# AI Codebase Doctor — Architectural Specification
+# Architecture Specification
 
-This document details the internal architecture, mathematical formulations, algorithms, and design choices powering **AI Codebase Doctor**.
+This document describes the modules, data structures, and execution pipeline implemented in `codebase_doctor` and `app.py`.
 
 ---
 
-## 1. System High-Level Topology
+## 1. System Topology
 
 ```text
-                                  ┌────────────────────────┐
-                                  │  Git Repository Source │
-                                  └───────────┬────────────┘
-                                              │
-                                              ▼
-                                  ┌────────────────────────┐
-                                  │      RepoManager       │
-                                  │ (Path normalization,  │
-                                  │  git diff, file tree)  │
-                                  └───────────┬────────────┘
-                                              │
-                                              ▼
-                                  ┌────────────────────────┐
-                                  │       CodeParser       │
-                                  │  (Python AST Visitor)  │
-                                  └───────────┬────────────┘
-                                              │
-                        ┌─────────────────────┴─────────────────────┐
-                        │ Symbols & Local Dependency Edges          │
-                        ▼                                           ▼
-            ┌────────────────────────┐                  ┌───────────────────────┐
-            │       CodeGraph        │                  │     RiskAnalyzer      │
-            │  (NetworkX MultiDiGraph)│                  │ (AST & Regex Rules)   │
-            └───────────┬────────────┘                  └───────────┬───────────┘
-                        │                                           │
-            ┌───────────┴────────────┐                              │
-            │ Reverse BFS Traversal  │                              │
-            ▼                        ▼                              │
-┌────────────────────────┐ ┌──────────────────────┐                 │
-│     ImpactAnalyzer     │ │       GraphRAG       │                 │
-│ (Blast Radius & Tree)  │ │ (Topology + Context) │                 │
-└───────────┬────────────┘ └──────────┬───────────┘                 │
-            │                         │                             │
-            └───────────┬─────────────┘                             │
-                        │                                           │
-                        ▼                                           │
-            ┌────────────────────────┐                              │
-            │     TestGenerator      │                              │
-            │  (Targeted Pytest)     │                              │
-            └───────────┬────────────┘                              │
-                        │                                           │
-                        ▼                                           │
-            ┌────────────────────────┐                              │
-            │       TestRunner       │                              │
-            │ (Isolated Subprocess)  │                              │
-            └───────────┬────────────┘                              │
-                        │                                           │
-                        └─────────────────────┬─────────────────────┘
-                                              │
-                                              ▼
-                                  ┌────────────────────────┐
-                                  │    ReportGenerator     │
-                                  │ (Rich CLI / MD / HTML) │
-                                  └────────────────────────┘
+Local Path / Git URL (/tree/<branch>/<subpath>, /blob/<branch>/<file>)
+   │
+   ▼
+RepoManager (codebase_doctor/repo_manager.py)
+   │  Shallow clone & cache, URL scoping, POSIX normalization, git diff, SHA-256 hashes
+   ▼
+CodeParser (codebase_doctor/parsers/)
+   │  Python ast + Tree-sitter (JS/TS/TSX, C/C++/Arduino, Go) + regex visitors
+   ├──────────────────────────────────────┐
+   ▼                                      ▼
+CodeGraph (codebase_doctor/graph.py)    RiskAnalyzer (codebase_doctor/risk_analyzer.py)
+   │  nx.DiGraph + O(1) lookup indices     Static AST & regex checks
+   ├──────────────────────┐               │
+   ▼                      ▼               │
+ImpactAnalyzer         GraphRAG           │
+   │  Reverse BFS         │  Context +    │
+   │  & Blast Radius      │  LLM / Offline│
+   ▼                      ▼               ▼
+TestGenerator & TestRunner             ReportGenerator & GraphVisualizer
+   │  Ephemeral pytest execution          Rich CLI, Markdown, PR comment, HTML, vis-network
+   ▼
+CLI (codebase_doctor/cli.py) & Streamlit UI (app.py)
 ```
+
+All high-level operations are coordinated by `CodebaseDoctor` in `codebase_doctor/doctor.py`.
 
 ---
 
-## 2. Deep Dive: Component by Component
+## 2. Core Data Models (`codebase_doctor/models.py`)
 
-### Component 1: Repository Discovery & Ingestion (`repo_manager.py`)
-- **Responsibility**: Ingests either a local path or remotely clones a GitHub repo.
-- **Key Operations**:
-  - Filters out virtualenvs, node_modules, build artifacts, and hidden cache directories.
-  - Normalizes OS-dependent paths (forward slashes) to ensure cross-platform reproducibility (Windows/Linux/macOS).
-  - Inspects `git diff` to identify modified files on active working branches or staging areas.
+- **`Symbol`** (`SymbolType`: `module`, `class`, `function`, `method`, `variable`, `test`, `struct`, `interface`, `enum`, `endpoint`, `schema`, `global`): Stores symbol name, `qualified_name`, normalized `file_path`, line range, `docstring`, `parameters`, `return_type`, `decorators`, cyclomatic `complexity`, bounded `source_code`, and `language`.
+- **`DependencyEdge`** (`EdgeType`: `IMPORTS`, `CALLS`, `DEFINES`, `INHERITS`, `INSTANTIATES`, `TESTS`, `INCLUDES`, `REFERENCES`): Directed relation from `source` to `target` with optional `line_number` and `metadata`.
+- **`RiskItem`** (`RiskCategory`, `RiskSeverity`: `LOW`, `MEDIUM`, `HIGH`, `CRITICAL`): Static finding with location, affected symbol, description, and remediation guidance.
+- **`ImpactReport` & `ChangesetImpactReport`**: Target file(s), target symbols, `ImpactNode` entries (with hop `depth` and `dependency_path`), `affected_files`, `blast_radius_score`, `risk_areas`, `suggested_tests`, `detailed_risks`, and `affected_test_files`.
+- **`TestSuiteExecution` & `TestResult`**: Subprocess `pytest` counts, duration, per-test outcomes, and raw output.
 
-### Component 2: Polyglot AST & Grammar Code Parser (`parser.py`)
-- **Multi-Language Design**:
-  - Python: AST visitor extracting imports, classes, functions, methods, calls, decorators, and cyclomatic complexity.
-  - C / C++ / Embedded / Arduino: Grammar parser extracting `#include` directives, structs, classes, Arduino hooks (`setup()`, `loop()`), hardware calls (`Serial.print()`, `WiFi.begin()`).
-  - JavaScript / TypeScript: Scanner extracting ES6 / CommonJS imports (`import`, `require`), classes (`class X extends Y`), async/arrow functions, and calls.
-  - Java / Kotlin: Extracting packages, imports, classes, interfaces, methods, and calls.
-  - Go: Extracting packages, imports, structs, interfaces, methods with receivers, and calls.
-  - SQL: DDL/DML parser extracting `CREATE TABLE`, `CREATE VIEW`, `PROCEDURE`, and relational foreign key dependencies.
-  - Shell / Scripts: Extracting `source` imports and shell function declarations.
-- **Why Grammar & AST over LLMs alone?**
-  - Deterministic $O(N)$ speed with zero token cost.
-  - Never hallucinates symbols or edge relationships.
-  - Scales across massive legacy multi-language repos.
+---
 
-### Component 3: Code Knowledge Graph (`graph.py`)
-- **Data Structure**: `networkx.DiGraph` representing a directed multigraph $G = (V, E)$.
-- **Node Set $V$**:
-  - Code symbols: Modules, Classes, Functions, Methods, Test cases.
-  - Node attributes: `file_path`, `line_start`, `line_end`, `complexity`, `docstring`.
-- **Edge Set $E$**:
-  - `IMPORTS`: $(M_1, M_2)$
-  - `DEFINES`: $(M, C)$ or $(C, F)$
-  - `CALLS`: $(F_1, F_2)$
-  - `INHERITS`: $(C_1, C_2)$
-  - `INSTANTIATES`: $(F, C)$
-- **PageRank Centrality**:
-  $$\text{PR}(u) = \frac{1 - d}{|V|} + d \sum_{v \in B_u} \frac{\text{PR}(v)}{L(v)}$$
-  Identifies architectural core bottlenecks (e.g. `PaymentService` or `database.db`) vs leaf utility scripts.
+## 3. Component Breakdown
 
-### Component 4: Change Impact Analysis ("Blast Radius Engine") (`impact.py`)
-- **Upstream Traversal (Reverse BFS)**:
-  - In a standard call graph, if function $A$ calls $B$, directed edge is $A \to B$.
-  - When modifying $B$, the affected components are the **callers** of $B$.
-  - We transpose graph $G \to G^T$ and execute a depth-limited Breadth-First Search (BFS) up to depth $k$:
-    $$\text{Reachable}(B) = \{ u \in V \mid \exists \text{ path from } B \text{ to } u \text{ in } G^T \}$$
-- **Blast Radius Scoring Formula**:
-  $$\text{Score} = \min\left(98.0, \; w_1 \frac{|F_{\text{impact}}|}{|F_{\text{total}}|} + w_2 \frac{|V_{\text{impact}}|}{|V_{\text{total}}|} + w_3 \cdot \text{PR}(T) + w_4 \cdot |V_{\text{impact}}|\right)$$
-  - Yields a normalized score between 0.0 and 100.0 categorized into Low, Medium, High, and Critical risk tiers.
+### Repository Ingestion & Git Diffing (`codebase_doctor/repo_manager.py`)
 
-### Component 5: Risk & Security Analyzer (`risk_analyzer.py`)
-Combines static AST pattern checking with domain heuristics:
-1. **Security Vulnerabilities**:
-   - Hardcoded tokens/secrets via regex heuristics.
-   - SQL injection via unparameterized f-string queries in database execute calls.
-   - Insecure deserialization via `pickle.loads`.
-   - Command injection via `os.system`.
-   - Cryptographically weak random number generators (`random` vs `secrets`).
-2. **Business Logic Flaws**:
-   - **Float Precision in Currency**: Detects floating-point arithmetic on currency variables, recommending `decimal.Decimal`.
-   - **Refund Bounds Violations**: Inspects refund handler functions for missing bounds checks against original transaction amount.
-   - **State Desynchronization**: Identifies ambiguous transaction status handling across exceptions.
+- **URL Parsing & Scoping (`ParsedGitURL`):** Normalizes local paths and remote Git URLs, including GitHub and GitLab `/tree/<branch>/<subpath>` and `/blob/<branch>/<file>` URLs.
+  - `/tree/` URLs check out the specified branch and set `scan_root` to the validated subpath while keeping `root_path` at the repository root.
+  - `/blob/` URLs record `focus_file` to prioritize that file in Graph-RAG retrieval and UI defaults while indexing the full repository.
+- **Caching & Shallow Clones:** Clones remote repositories with `--depth 1` and `GIT_TERMINAL_PROMPT=0` into `~/.cache/codebase_doctor/repos/<slug>-<hash>` (or `CODEBASE_DOCTOR_CACHE_DIR`). Existing checkouts are reused unless `refresh=True` (`--refresh`) triggers a fetch and reset.
+- **Discovery & Hashing:** Walks `scan_root` while pruning ignored directories (`.git`, `node_modules`, `venv`, `.venv`, build/cache directories), lockfiles, minified assets (`.min.js`, `.min.css`, `.bundle.js`), and files larger than `512 KiB`. Computes SHA-256 hashes for incremental change detection (`get_incremental_changes`).
+- **Diff Inspection:** `get_changed_files` inspects unstaged, staged, and untracked files (falling back to `HEAD~1` when clean) or diffs against a `base_ref`. Shallow clones automatically attempt `--deepen=1`, branch fetch, or `--unshallow` via `_ensure_ref_available` when needed.
 
-### Component 6: Graph-Augmented RAG (`rag.py` & `llm_provider.py`)
-- **Why Traditional Vector RAG Fails on Code**:
-  - Vector similarity only matches text embeddings (cosine distance). It has zero concept of caller hierarchy, inheritance, or transitive dependencies.
-- **Graph-RAG Solution**:
-  1. Identifies query symbols.
-  2. Extracts immediate graph neighborhood ($1$-hop callees, $2$-hop reverse callers, upstream blast radius).
-  3. Fuses topological structural context with source code snippets.
-  4. Prompt provides deterministic architectural facts to the LLM (or offline heuristic engine), eliminating hallucinations.
+### Polyglot Parsing (`codebase_doctor/parsers/` and `codebase_doctor/parser.py`)
 
-### Component 7: Automated Test Suite Generator & Runner (`test_generator.py` & `test_runner.py`)
-- Synthesizes clean Pytest test cases targeting identified risk areas:
-  - `test_refund_after_partial_payment`: tests boundary condition on refund reversal.
-  - `test_currency_conversion`: tests precision invariance across exchange rates.
-  - `test_failed_payment_retry`: tests state machine failure transition.
-  - Downstream integration tests: tests caller contracts.
-- Uses `unittest.mock` to stub network gateways and databases for deterministic execution.
-- Invokes `pytest` in an isolated subprocess with PYTHONPATH properly bound, parses JSON/stdout results, and outputs pass/fail metrics.
+`codebase_doctor/parser.py` is a compatibility re-export shim for the `codebase_doctor.parsers` package:
+
+- **`base.py` (`CodeParser`, `BaseTreeSitterVisitor`, `_mask_text`):** Routes files by extension/name, caches Tree-sitter `Language` instances, strips comments/strings in `_mask_text` while preserving line numbers, and computes iterative AST cyclomatic complexity.
+- **`python_parser.py` (`_ASTVisitor`, `parse_python_source`):** Uses Python's standard `ast` module to extract modules, classes, methods, functions, decorators, docstrings, McCabe complexity, imports, inheritance, instantiations, and calls.
+- **`treesitter_parsers.py` (`_TreeSitterJSVisitor`, `_TreeSitterCppVisitor`, `_TreeSitterGoVisitor`):** Concrete Tree-sitter AST visitors for JavaScript/TypeScript/TSX/Vue/Svelte, C/C++/Headers/Arduino (`.ino`), and Go. If Tree-sitter grammars are unavailable or fail at runtime, `CodeParser` falls back automatically to the corresponding regex visitor.
+- **`regex_parsers.py`:** Regex-based visitors for Java/Kotlin/Scala (`_JavaVisitor`), Rust (`_RustVisitor`), SQL (`_SqlVisitor`), Shell/PowerShell (`_ShellVisitor`), Config/Dockerfile/Makefile (`_ConfigVisitor`), fallback JS/C++/Go (`_JSVisitor`, `_CppArduinoVisitor`, `_GoVisitor`), and generic files (`_GenericVisitor`).
+
+### Code Knowledge Graph (`codebase_doctor/graph.py`)
+
+`CodeGraph` maintains two `networkx.DiGraph` instances:
+
+1. **Symbol Graph (`self.graph`):** Nodes are symbol qualified names (`file_path`, `line_start`, `line_end`, `complexity`, `docstring`) and unresolved external targets; edges store `edge_type`.
+2. **File Dependency Graph (`self.file_level_graph`):** Nodes are normalized POSIX file paths; edges represent cross-file dependencies.
+
+Key mechanisms:
+- **Two-Pass Indexing (`CodebaseDoctor.scan`):** Pass 1 parses all files, registers symbols, caches file hashes, and runs `RiskAnalyzer`. Pass 2 resolves and inserts edges once the full repository symbol table is populated.
+- **Indexed Target Resolution (`_resolve_target`):** Uses O(1) lookup indices (`_file_by_basename`, `_symbols_by_short_name`, `_class_symbols_by_name`, `_suffix_index`) to resolve imports (relative paths, `@/` aliases, C/C++ header basenames, dotted module names) and calls (local file symbols first, dotted suffix matches, and PascalCase class names—never matching bare lowercase names globally across files).
+- **Reverse BFS Traversal (`get_upstream_dependents`):** Walks `in_edges` via breadth-first search up to `max_depth`. Excludes `EdgeType.DEFINES` by default so container modules/classes are not falsely reported as callers of the symbols they define.
+- **Incremental Updates (`remove_file`, `prune_orphan_nodes`):** On incremental scans, deleted and modified files are removed, only changed/added files are re-parsed and re-audited, surviving edges are re-linked, degree-0 orphan external nodes are pruned, and `file_level_graph` and PageRank caches are rebuilt.
+- **Metrics:** PageRank centrality (`nx.pagerank`, `alpha=0.85`), filtered internal top symbols (`get_top_symbols` excluding unresolved references and tests), and cycle detection (`nx.simple_cycles` on `file_level_graph`).
+
+### Change Impact & Blast Radius (`codebase_doctor/impact.py`, `codebase_doctor/formatting.py`)
+
+- **Single-Target Analysis (`analyze_change`):** Resolves a target file or symbol, executes reverse BFS at symbol and file levels, filters test files into `affected_test_files`, and computes a bounded blast radius score (`5.0` to `98.0`) combining impacted file ratio (`40%`), impacted component ratio (`25%`), target PageRank centrality (`25%`), and component count (`10%`).
+- **Multi-File Changeset Analysis (`analyze_changeset`):** Runs `analyze_change` per modified file, takes the union of affected components (retaining minimum hop depth) and affected files (excluding modified files themselves), deduplicates risks, and scales the combined score up to `99.0`.
+- **Structural Signals & Formatting:** Appends high centrality, circular dependency participation, and high cyclomatic complexity (`>= 10`) notes, derives suggested test names from symbols/risks/dependents, and formats shared ASCII dependency trees via `codebase_doctor/formatting.py`.
+
+### Static Risk Analyzer (`codebase_doctor/risk_analyzer.py`)
+
+Runs per-file static checks during indexing and impact analysis:
+- **Cross-language regex & logic checks:** Hardcoded secrets/tokens, string-formatted SQL execution, and floating-point arithmetic on financial identifiers (with comment stripping via `_strip_line_comment`).
+- **Python AST checks (`_RiskVisitor` & business-logic passes):** `pickle.loads`, `os.system`, `subprocess(..., shell=True)`, `eval`/`exec`, `yaml.load` without SafeLoader, weak PRNG (`random`), bare/swallowed `except` handlers, float arithmetic in financial functions, refund bounds checks, and status-transition exceptions.
+- **Language-specific checks:** C/C++/Arduino memory and hardware patterns (`strcpy`, `sprintf`, `gets`, `malloc`/`free`, `String` heap usage, blocking `delay()`), JS/TS (`eval`, `innerHTML`/`dangerouslySetInnerHTML`), Shell (`eval`, unquoted variables, `curl | sh`), and SQL (`DROP`/`TRUNCATE` without guards, dynamic `EXEC`).
+
+### Graph-Augmented RAG & LLM Providers (`codebase_doctor/rag.py`, `codebase_doctor/llm_provider.py`)
+
+- **Intent Classification (`classify_query_intent`):** Classifies queries into `overview`, `impact`, `risk`, or `targeted`.
+- **Hybrid Retrieval (`GraphRAG._find_relevant_symbols`):**
+  - `overview` queries select diverse, non-config, non-test central code symbols ranked by PageRank.
+  - Targeted/impact/risk queries tokenize camelCase, PascalCase, and `snake_case` identifiers, score exact filename/path matches, `focus_file` matches, symbol/qualified names, docstrings, bounded source tokens, and PageRank tie-breakers, deprioritize config/test noise unless requested, and enforce per-file diversity caps.
+  - Weak follow-up queries (`top_score < 12.0`) are augmented with the previous user turn from conversation history.
+- **Context Assembly:** Combines a cached `=== Repository Overview ===` block (metrics, languages, circular cycles, top symbols, directory layout, README excerpt), `=== Symbol: ... ===` blocks (signature, complexity, docstring, 2-hop upstream callers, 2-hop downstream callees, file risks, bounded source), and `=== Detected Static Risks ===`.
+- **Providers & Lazy Resolution:** `CodebaseDoctor.llm` resolves lazily so `scan`, `impact`, `risks`, and `diff` incur zero network probing overhead. Supported providers:
+  - `OfflineDoctorEngine` (deterministic structured synthesis, zero external APIs)
+  - `GroqProvider`, `OpenAIProvider`, `GeminiProvider`, `OllamaProvider` (via `httpx`)
+  - On `LLMProviderError`, `GraphRAG.answer_query` automatically falls back to `OfflineDoctorEngine` and surfaces `used_fallback` and `provider_error`.
+
+### Test Generation, Execution, Reporting & Visualization
+
+- **Test Generation (`codebase_doctor/test_generator.py`):** Generates `pytest` suites from AST symbols, runtime `inspect` signatures, and static risks (with optional LLM generation when `use_llm=True` and a non-offline provider is active, plus fallback suites for non-Python targets). By default `CodebaseDoctor` writes generated suites to an ephemeral directory under `<tempdir>/codebase_doctor_tests/<repo_hash>/` rather than mutating the target repository; `--save-tests` or `--output-dir` overrides this.
+- **Test Execution (`codebase_doctor/test_runner.py`):** Locates a target `.venv`/`venv` Python with `pytest` installed before falling back to `sys.executable`, sets `PYTHONPATH` to include `scan_root` and `repo_root`, runs `pytest -v --tb=short` in a subprocess, and parses per-test results.
+- **Reporting (`codebase_doctor/reporter.py`):** Renders Rich terminal panels/trees/tables, Markdown reports, GitHub PR review comments, and standalone HTML reports.
+- **Visualization (`codebase_doctor/visualizer.py`):** Builds interactive `vis-network` HTML views for both single/changeset blast radius graphs (color-coded by ground zero, depth 1, depth 2+, and surrounding nodes) and full-repository architecture graphs (grouped by language and sized by PageRank).
+- **UI (`app.py`):** Streamlit application caching indexed `CodebaseDoctor` instances per repository independently of the selected AI engine (`@st.cache_resource`), exposing Ask Repository, Architecture & Graph, Change Impact & Tests, Git Diff Review, Risk Audit, and Export Reports tabs.

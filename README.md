@@ -1,182 +1,133 @@
-# AI Codebase Doctor
+# Codebase Knowledge Graph
 
-> **Autonomous architectural intelligence for legacy codebases.**
-> Predict change blast radiuses, detect hidden security/financial risks, answer architectural questions with Graph-RAG, and auto-generate & run regression tests.
+Static code knowledge graph, change impact analyzer, risk scanner, and Graph-RAG Q&A tool for local repositories and remote Git URLs.
 
-[![Python 3.9+](https://img.shields.io/badge/python-3.9+-blue.svg)](https://www.python.org/downloads/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![Tests Passing](https://img.shields.io/badge/tests-44%20passed-brightgreen.svg)]()
+## Capabilities
 
----
+- **Local & Remote Repository Ingestion:** Analyze local directories or remote GitHub/GitLab URLs, including `/tree/<branch>/<subpath>` directory scoping and `/blob/<branch>/<file>` file focus. Remote clones are shallow-cached under `~/.cache/codebase_doctor/repos` (configurable via `CODEBASE_DOCTOR_CACHE_DIR`) and updated on demand with `--refresh`.
+- **Polyglot Parsing:** Parses Python via `ast`; JavaScript, TypeScript/TSX, C/C++/Arduino, and Go via Tree-sitter (with regex fallbacks); and Java/Kotlin/Scala, Rust, SQL, Shell, and configuration files via regex scanners.
+- **Knowledge Graph & Reverse-BFS Impact Analysis:** Builds symbol-level and file-level directed graphs in NetworkX, computes PageRank centrality and circular import cycles, and traverses reverse caller/import edges (excluding `DEFINES` container edges) to calculate blast radius scores (`0`–`100`) and affected components.
+- **Graph-Augmented Q&A (`ask`):** Answers repository overview, targeted symbol, impact, and risk questions by combining repository metadata, README context, identifier-scored symbols, 2-hop graph callers/callees, and static risks. Works deterministically offline (`OfflineDoctorEngine`) or with Groq, Google Gemini, OpenAI, or local Ollama.
+- **Static Risk Scanning:** Detects common security, memory-safety, hardware/IoT, and business-logic patterns across supported languages.
+- **Ephemeral Verification Tests:** Generates `pytest` suites grounded in AST symbols and signatures into an isolated temporary directory by default (leaving the target repository clean unless `--save-tests` or `--output-dir` is specified), executes them in a subprocess, and exports terminal, Markdown, HTML, or GitHub PR comment reports.
+- **CLI & Web Dashboard:** Full Click CLI (`codebase_doctor.cli` / `codebase-doctor`) and a 6-tab Streamlit interface (`app.py`).
 
-## The Real-World Problem
+## Installation
 
-In 5–10 year-old enterprise codebases, when a developer asks:
-> *"If I modify this authentication function or payment service, what else could break?"*
-
-Normally, engineers must manually grep through hundreds of files, trace mental call stacks, or pray their integration tests catch regressions.
-
-**AI Codebase Doctor** solves this deterministically. It connects to any Git repository, builds a multi-level Code Knowledge Graph using AST parsing, calculates the exact blast radius of a change using reverse graph traversal, discovers domain/security risks, auto-generates executable Pytest suites for affected callers, and runs them automatically.
-
----
-
-## Quick Demo
+Requires Python 3.9+ and `git` on `PATH` for remote repository cloning and diff analysis.
 
 ```bash
-python -m codebase_doctor.cli impact payment_service.py --repo demo_repo
-```
-
-### System Response:
-
-```text
-┌─────────────────────────────────────────────────────────────────────────────┐
-│ AI Codebase Doctor - Impact & Risk Analysis                                 │
-│ Target: payment_service.py (PaymentService)                                 │
-│ Blast Radius Score: 64.8 / 100                                              │
-└─────────────────────────────────────────────────────────────────────────────┘
-
-Potentially affected:
-PaymentService
-├── RefundService
-├── InvoiceService
-├── NotificationService
-└── OrderService
-
-Risk areas:
- - Currency conversion
- - Payment status synchronization
- - Refund calculation
-
-Suggested tests:
- ✓ test_refund_after_partial_payment
- ✓ test_currency_conversion
- ✓ test_failed_payment_retry
- ✓ test_payment_status_sync_on_network_timeout
- ✓ test_refundservice_integration_with_paymentservice
- ✓ test_invoice_service_integration_with_paymentservice
-
-Automated Test Execution Results:
-                   Pytest Execution: 6/6 Passed (0.846s)                   
-┌──────────────────────────────────────────────────────┬────────┬─────────┐
-│ Test Case                                            │ Status │ Message │
-├──────────────────────────────────────────────────────┼────────┼─────────┤
-│ test_refund_after_partial_payment                    │ PASSED │ OK      │
-│ test_currency_conversion                             │ PASSED │ OK      │
-│ test_failed_payment_retry                            │ PASSED │ OK      │
-│ test_payment_status_sync                             │ PASSED │ OK      │
-│ test_refundservice_integration_with_paymentservice   │ PASSED │ OK      │
-│ test_invoice_service_integration_with_paymentservice │ PASSED │ OK      │
-└──────────────────────────────────────────────────────┴────────┴─────────┘
-```
-
----
-
-## Architectural Pipeline
-
-```text
-┌─────────────────────────┐
-│ Git Repo / Local Folder │
-└────────────┬────────────┘
-             │ 1. Repository Discovery & Ingestion
-             ▼
-┌─────────────────────────┐
-│   AST Semantic Parser   │ ➔ Extracts Classes, Methods, Calls, Imports,
-└────────────┬────────────┘   Complexity (McCabe), & Docstrings
-             │ 2. Symbol & Edge Resolution
-             ▼
-┌─────────────────────────┐
-│   Code Knowledge Graph  │ ➔ Directed Graph (NetworkX), PageRank Centrality,
-└────────────┬────────────┘   Circular Dependency Detection
-             │ 3. Reverse Graph BFS Traversal
-             ▼
-┌─────────────────────────┐
-│  Impact & Blast Radius  │ ➔ Identifies direct & transitive callers,
-│         Engine          │   calculates Blast Radius Score (0-100)
-└────────────┬────────────┘
-             │ 4. Static & Heuristic Scan
-             ▼
-┌─────────────────────────┐
-│  Risk & Bug Analyzer    │ ➔ Detects SQL Injection, Float Currency Drift,
-└────────────┬────────────┘   Refund Bound Flaws, Silent Error Suppression
-             │ 5. Automated Generation
-             ▼
-┌─────────────────────────┐
-│   Test Suite Generator  │ ➔ Produces self-contained Pytest suites targeting
-└────────────┬────────────┘   risk areas with unit mocks
-             │ 6. Subprocess Execution
-             ▼
-┌─────────────────────────┐
-│   Pytest Test Runner    │ ➔ Executes generated tests, captures stdout/err,
-└────────────┬────────────┘   records pass/fail metrics
-             │ 7. Multi-Channel Output
-             ▼
-┌───────────────────────────────────────────────────┐
-│  Rich CLI  |  Markdown / HTML  |  Streamlit App   │
-└───────────────────────────────────────────────────┘
-```
-
----
-
-## Getting Started
-
-### 1. Installation
-
-```bash
-git clone https://github.com/your-org/codebase-doctor.git
-cd "codebase knowledge graph"
 pip install -r requirements.txt
 ```
 
-### 2. Run CLI Commands
+To install the package and the `codebase-doctor` console script in editable mode:
 
-#### Scan Codebase Architecture & PageRank:
 ```bash
-# Full codebase scan
+pip install -e .
+```
+
+### Optional LLM Configuration
+
+`ask` runs deterministically without any API keys using `--provider offline` (or `--provider auto` when no keys or local Ollama server are present). To enable cloud or local LLM synthesis, configure any of the following in `.env` or your environment:
+
+- `GROQ_API_KEY` (Groq)
+- `GEMINI_API_KEY` or `GOOGLE_API_KEY` (Google Gemini)
+- `OPENAI_API_KEY` (OpenAI)
+- Local Ollama running at `http://127.0.0.1:11434`
+
+## CLI Usage
+
+Commands can be invoked with `python -m codebase_doctor.cli` (or `codebase-doctor` if installed).
+
+### Clone a Remote Repository
+
+```bash
+python -m codebase_doctor.cli clone https://github.com/pallets/markupsafe
+python -m codebase_doctor.cli clone https://github.com/pallets/markupsafe --target ./tmp_markupsafe --refresh
+```
+
+### Scan Architecture & Centrality
+
+```bash
+# Full scan on a local directory or remote URL
 python -m codebase_doctor.cli scan --repo demo_repo
+python -m codebase_doctor.cli scan --repo https://github.com/pallets/markupsafe/tree/main
 
-# Incremental scan (only re-parses modified/added files)
+# Incremental rescan (or force-refresh a cached remote clone)
 python -m codebase_doctor.cli scan --repo demo_repo --incremental
+python -m codebase_doctor.cli scan --repo https://github.com/pallets/markupsafe --refresh
 ```
 
-#### Predict Blast Radius & Auto-Run Tests:
+### Ask Architectural Questions (Graph-RAG)
+
 ```bash
+# Deterministic offline analysis
+python -m codebase_doctor.cli ask "What does this repository do?" --repo https://github.com/pallets/markupsafe --provider offline
+
+# Branch/subpath URL or specific symbol question
+python -m codebase_doctor.cli ask "How does escape work?" --repo https://github.com/pallets/markupsafe/tree/main --provider offline
+
+# Select a specific LLM provider and model
+python -m codebase_doctor.cli ask "What depends on PaymentService?" --repo demo_repo --provider groq --model llama-3.3-70b-versatile
+```
+
+Supported `--provider` values: `auto`, `groq`, `gemini`, `openai`, `ollama`, `offline`.
+
+### Analyze Change Blast Radius & Run Tests
+
+```bash
+# Analyze a file or symbol and run generated tests in an ephemeral temp directory
 python -m codebase_doctor.cli impact payment_service.py --repo demo_repo
-```
 
-#### Export Markdown and HTML Reports:
-```bash
+# Skip test execution or export reports
+python -m codebase_doctor.cli impact payment_service.py --repo demo_repo --no-tests
 python -m codebase_doctor.cli impact payment_service.py --repo demo_repo --export-md report.md --export-html report.html
+
+# Save generated tests into the repository's tests/ directory or a custom directory
+python -m codebase_doctor.cli impact payment_service.py --repo demo_repo --save-tests
+python -m codebase_doctor.cli impact payment_service.py --repo demo_repo --output-dir ./generated_tests
 ```
 
-#### Query Architecture via Graph-Augmented RAG:
+### Inspect Git Diff Impact
+
 ```bash
-python -m codebase_doctor.cli ask "If I modify this authentication function, what else could break?" --repo demo_repo
+# Uncommitted changes (falling back to HEAD~1 if working tree is clean)
+python -m codebase_doctor.cli diff --repo .
+
+# Diff against a base branch or ref, and export PR markdown / HTML
+python -m codebase_doctor.cli diff --repo . --base main --no-tests --export-pr pr_impact.md --export-html diff_report.html
 ```
 
-#### Scan Entire Codebase for Security & Logic Risks:
+Supports `--refresh`, `--save-tests`, and `--output-dir` as well.
+
+### Audit Static Risks
+
 ```bash
 python -m codebase_doctor.cli risks --repo demo_repo
 ```
 
-### 3. Launch the Interactive Web Dashboard
+## Streamlit Web Dashboard
+
+Launch the interactive dashboard:
 
 ```bash
 streamlit run app.py
 ```
-Open [http://localhost:8501](http://localhost:8501) in your browser to interact with the visual dependency tree, test runner, and Graph-RAG chat. Includes instant **Full Re-Scan** and **Incremental** scan controls.
 
----
+The dashboard provides six tabs:
+1. **Ask Repository:** Multi-turn Graph-RAG chat with retrieved node/file citations, context inspector, and provider selector.
+2. **Architecture & Graph:** Repository metrics, language distribution, PageRank ranking, and an interactive architecture graph.
+3. **Change Impact & Tests:** Per-file blast radius scoring, interactive impact graph, risk flags, and on-demand ephemeral (or opt-in saved) `pytest` execution.
+4. **Git Diff Review:** Working tree diff, base-ref diff, or simulated multi-file changeset impact analysis.
+5. **Risk Audit:** Filterable table of detected security, logic, concurrency, memory-safety, and hardware/IoT risks.
+6. **Export Reports:** Downloadable Markdown and HTML impact/changeset reports.
 
-## Running the Test Suite
+## Running Tests
 
 ```bash
 python -m pytest tests -v
 ```
-All 44 comprehensive unit, graph, cycle, risk, Tree-sitter AST, incremental indexing, and integration tests pass deterministically.
 
----
+## Documentation
 
-## In-Depth Documentation
-
-- [ARCHITECTURE.md](file:///c:/Users/Jason%20Dsouza/OneDrive/Desktop/codebase%20knowledge%20graph/ARCHITECTURE.md): Full deep-dive into AST visitor patterns, Graph Theory, PageRank centrality, and Graph-RAG.
-- [INTERVIEW_GUIDE.md](file:///c:/Users/Jason%20Dsouza/OneDrive/Desktop/codebase%20knowledge%20graph/INTERVIEW_GUIDE.md): **Step-by-step interview script**, system design answers, scaling to 10M LOC, and trade-off defense.
+- [ARCHITECTURE.md](ARCHITECTURE.md): Module-by-module design, graph model, blast radius scoring, parser pipeline, and Graph-RAG retrieval details.
