@@ -372,6 +372,34 @@ class TestGenerator:
         mod_name, sys_paths = self._resolve_python_import_spec(target_abs_path, repo_root, scan_root)
         local_top_modules = self._collect_local_top_modules(repo_root, scan_root, sys_paths, graph, mod_name)
 
+        # Map affected Python components and collect their sys.path / module specs upfront
+        # so _SYS_PATHS and LOCAL_TOP_MODULES cover every impacted downstream module.
+        comp_by_key: Dict[str, ImpactNode] = {}
+        comp_import_specs: Dict[str, Tuple[Optional[str], List[Path]]] = {}
+        merged_sys_paths: List[Path] = list(sys_paths)
+        seen_sys_paths: Set[Path] = set(sys_paths)
+        extra_comp_paths: List[Path] = []
+
+        for comp in report.affected_components:
+            comp_norm = re.sub(r"[^a-z0-9]", "", comp.symbol_name.lower())
+            if comp_norm and comp.file_path.endswith((".py", ".pyw")):
+                comp_by_key[comp_norm] = comp
+                comp_abs = self._resolve_target_abs_path(comp.file_path, repo_root, scan_root)
+                comp_mod, comp_sys_paths = self._resolve_python_import_spec(comp_abs, repo_root, scan_root)
+                comp_import_specs[comp.file_path] = (comp_mod, comp_sys_paths)
+                for p in comp_sys_paths:
+                    if p not in seen_sys_paths:
+                        seen_sys_paths.add(p)
+                        merged_sys_paths.append(p)
+                        extra_comp_paths.append(p)
+                if comp_mod:
+                    local_top_modules.add(comp_mod.split(".")[0])
+
+        if extra_comp_paths:
+            local_top_modules.update(
+                self._collect_local_top_modules(repo_root, scan_root, extra_comp_paths, graph, mod_name)
+            )
+
         classes, methods_by_class, functions = self._partition_file_symbols(symbols, mod_name)
         class_by_key: Dict[str, Symbol] = {}
         for cls in classes:
@@ -389,7 +417,7 @@ class TestGenerator:
                 method_by_key[meth.name.lower()] = (cls, meth)
                 method_by_key[re.sub(r"[^a-z0-9]", "", meth.name.lower())] = (cls, meth)
 
-        sys_path_strs = [str(p) for p in sys_paths]
+        sys_path_strs = [str(p) for p in merged_sys_paths]
         header = f'''"""
 Automated Contract & Regression Test Suite for {target_name}
 Target File: {target_file}
@@ -401,6 +429,7 @@ import importlib.util
 import inspect
 from pathlib import Path
 import sys
+import typing
 import pytest
 
 _SYS_PATHS = {repr(sys_path_strs)}
@@ -459,13 +488,6 @@ def _import_target_module():
             used_names.add(cand)
             return cand
 
-        # Map affected Python components by normalized name for integration tests
-        comp_by_key: Dict[str, ImpactNode] = {}
-        for comp in report.affected_components:
-            comp_norm = re.sub(r"[^a-z0-9]", "", comp.symbol_name.lower())
-            if comp_norm and comp.file_path.endswith((".py", ".pyw")):
-                comp_by_key[comp_norm] = comp
-
         def _allows_exact_sig_check(sym: Symbol) -> bool:
             allowed = {"staticmethod", "classmethod", "abstractmethod"}
             return not any(d.split(".")[-1] not in allowed for d in sym.decorators)
@@ -484,18 +506,35 @@ def _import_target_module():
     cls_obj = getattr(mod, {repr(cls_sym.name)})
     assert inspect.isclass(cls_obj)
 
-    sig = inspect.signature(cls_obj)
-    required_params = [
-        p for p in sig.parameters.values()
-        if p.default is inspect.Parameter.empty
-        and p.kind not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
-    ]
-    if not required_params:
-        instance = cls_obj()
-        assert isinstance(instance, cls_obj)
-    else:
+    is_typed_dict = (
+        getattr(typing, "is_typeddict", lambda _c: False)(cls_obj)
+        or (hasattr(cls_obj, "__required_keys__") and hasattr(cls_obj, "__optional_keys__"))
+    )
+    if is_typed_dict:
         assert callable(cls_obj)
-        assert len(required_params) > 0
+        assert isinstance(getattr(cls_obj, "__annotations__", {{}}), dict)
+    elif inspect.isabstract(cls_obj):
+        assert callable(cls_obj)
+        assert bool(getattr(cls_obj, "__abstractmethods__", ()))
+    elif getattr(cls_obj, "_is_protocol", False):
+        assert callable(cls_obj)
+    else:
+        try:
+            sig = inspect.signature(cls_obj)
+        except (ValueError, TypeError):
+            assert callable(cls_obj)
+        else:
+            required_params = [
+                p for p in sig.parameters.values()
+                if p.default is inspect.Parameter.empty
+                and p.kind not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+            ]
+            if not required_params:
+                instance = cls_obj()
+                assert isinstance(instance, cls_obj)
+            else:
+                assert callable(cls_obj)
+                assert len(required_params) > 0
 
     for method_name, expected_params in {repr(method_specs)}:
         assert hasattr(cls_obj, method_name), f"Missing expected method {{method_name}} on {cls_sym.name}"
@@ -534,8 +573,11 @@ def _import_target_module():
         assert param_name in sig.parameters'''
 
         def _render_integration_test(test_fn_name: str, comp: ImpactNode) -> str:
-            comp_abs = self._resolve_target_abs_path(comp.file_path, repo_root, scan_root)
-            comp_mod, _ = self._resolve_python_import_spec(comp_abs, repo_root, scan_root)
+            if comp.file_path in comp_import_specs:
+                comp_mod, _ = comp_import_specs[comp.file_path]
+            else:
+                comp_abs = self._resolve_target_abs_path(comp.file_path, repo_root, scan_root)
+                comp_mod, _ = self._resolve_python_import_spec(comp_abs, repo_root, scan_root)
             if comp_mod:
                 if comp.symbol_type == SymbolType.MODULE:
                     return f'''def {test_fn_name}():

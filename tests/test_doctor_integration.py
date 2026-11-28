@@ -344,3 +344,65 @@ def test_doctor_ask_forwards_history_and_uses_cached_risks(tmp_path):
     assert "What about edge cases?" in recorded_histories[0][2]["content"]
 
 
+def test_generated_tests_handle_abc_and_typeddict_without_instantiation_crash(tmp_path):
+    """Generated class tests must guard abc.ABC and TypedDict classes rather than calling cls() / isinstance()."""
+    (tmp_path / "contracts.py").write_text(
+        "from abc import ABC, abstractmethod\n"
+        "from typing import TypedDict\n\n"
+        "class AbstractStore(ABC):\n"
+        "    @abstractmethod\n"
+        "    def save(self, record: dict) -> bool:\n"
+        "        ...\n\n"
+        "class RecordPayload(TypedDict):\n"
+        "    record_id: str\n"
+        "    amount: int\n",
+        encoding="utf-8",
+    )
+
+    doctor = CodebaseDoctor(repo_path=str(tmp_path))
+    doctor.scan()
+    report = doctor.analyze_change("contracts.py")
+
+    execution, test_path = doctor.generate_and_run_tests(report)
+    generated_code = test_path.read_text(encoding="utf-8")
+    assert "inspect.isabstract" in generated_code
+    assert "is_typeddict" in generated_code
+    assert execution.total >= 2
+    assert execution.passed >= 2
+    assert execution.failed == 0
+    assert execution.pass_rate == 100.0
+
+
+def test_generated_integration_tests_import_downstream_from_hyphenated_dir(tmp_path):
+    """Impacted downstream modules in non-identifier directories (e.g. my-service/consumer.py) must import cleanly."""
+    (tmp_path / "core.py").write_text(
+        "def ping(name: str) -> str:\n"
+        "    return f'pong:{name}'\n",
+        encoding="utf-8",
+    )
+    svc_dir = tmp_path / "my-service"
+    svc_dir.mkdir()
+    (svc_dir / "consumer.py").write_text(
+        "from core import ping\n\n"
+        "class ServiceConsumer:\n"
+        "    def run(self) -> str:\n"
+        "        return ping('ok')\n",
+        encoding="utf-8",
+    )
+
+    doctor = CodebaseDoctor(repo_path=str(tmp_path))
+    doctor.scan()
+    report = doctor.analyze_change("core.py")
+
+    assert any("consumer" in t for t in report.suggested_tests)
+    execution, test_path = doctor.generate_and_run_tests(report)
+    generated_code = test_path.read_text(encoding="utf-8")
+    assert repr(str(svc_dir.resolve())) in generated_code
+    assert "ModuleNotFoundError" not in execution.raw_output
+    assert execution.total >= 2
+    assert execution.passed >= 2
+    assert execution.failed == 0
+    assert execution.pass_rate == 100.0
+
+
+
