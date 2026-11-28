@@ -395,7 +395,7 @@ class RiskAnalyzer:
 
     _WORD_BOUNDARY_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z]|\d|$)|[A-Z]?[a-z]+|\d+")
     _NON_PY_REFUND_DECL_RE = re.compile(
-        r"""(?:^|\n)[ \t]*(?:(?:export|public|private|protected|internal|static|async|virtual|override|const|let|var|def|func|fn|function)[ \t]+)*(?:[A-Za-z_][\w<>\[\], \t\*&]*[ \t]+)?([A-Za-z_]\w*)[ \t]*(?:=[ \t]*(?:async[ \t]*)?\([^)]*\)(?:[ \t]*:[ \t]*[^\n=>]+)?[ \t]*=>|\([^)]*\)[ \t]*(?:->[ \t]*[^{\n]+|:[ \t]*[^{\n]+)?[ \t]*(?:\{|=>))""",
+        r"""(?:^|\n)[ \t]*(?:(?:export|public|private|protected|internal|static|async|virtual|override|const|let|var|def|func|fn|function)[ \t]+)*(?:[A-Za-z_][\w<>\[\], \t\*&]*[ \t]+)?([A-Za-z_]\w*)[ \t]*(?:=[ \t]*(?:async[ \t]*)?\([^)]*\)(?:[ \t]*:[ \t]*(?:(?!=>)[^\n])+)?[ \t]*=>|\([^)]*\)[ \t]*(?:->[ \t]*[^{\n]+|:[ \t]*[^{\n]+)?[ \t]*(?:\{|=>))""",
         re.IGNORECASE,
     )
 

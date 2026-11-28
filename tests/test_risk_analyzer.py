@@ -157,11 +157,16 @@ export const refundOrderChecked = async (amount: number, cap: number): Promise<n
     throw new Error("Exceeds cap");
 };
 
-export const refundOrderUnchecked = async (amount) => {
+export const refundOrderUnchecked = async (amount: number): Promise<number> => {
     const payload = { amount };
     return dispatchTransfer(payload);
 };
 '''
+    blocks = analyzer._extract_non_python_refund_blocks(ts_arrow_refunds)
+    assert [name for _, name, _ in blocks] == ["refundOrderChecked", "refundOrderUnchecked"]
+    assert "amount <= cap" in blocks[0][2]
+    assert "dispatchTransfer(payload)" in blocks[1][2]
+
     risks = analyzer.analyze_file("refund_arrows.ts", ts_arrow_refunds)
     refund_boundary = [r for r in risks if "refund" in r.title.lower()]
     assert len(refund_boundary) == 1
