@@ -148,7 +148,9 @@ def test_cli_diff_command(tmp_path):
 
     # 1. Non-git repo
     res_non_git = runner.invoke(main, ["diff", "--repo", str(tmp_path)])
-    assert "Not a git repository" in res_non_git.output or res_non_git.exit_code == 0
+    assert res_non_git.exit_code == 0
+    assert "Not a git repository" in res_non_git.output
+    assert "[error]" not in res_non_git.output
 
     # 2. Git repo with modifications
     repo_dir = tmp_path / "cli_git_repo"
@@ -172,10 +174,24 @@ def test_cli_diff_command(tmp_path):
     ])
 
     assert result.exit_code == 0
+    assert "[diff]" not in result.output
+    assert "[saved]" not in result.output
     assert pr_out_path.exists()
     pr_content = pr_out_path.read_text(encoding="utf-8")
     assert "calc.py" in pr_content
     assert "Blast Radius" in pr_content
+
+    # 3. Diff supports --output-dir and --refresh cleanly without mutating repo/tests by default
+    custom_out = tmp_path / "custom_diff_tests"
+    res_tests = runner.invoke(main, [
+        "diff",
+        "--repo", str(repo_dir),
+        "--refresh",
+        "--output-dir", str(custom_out),
+    ])
+    assert res_tests.exit_code == 0
+    assert not (repo_dir / "tests").exists()
+    assert custom_out.exists() and list(custom_out.glob("test_generated_*.py"))
 
 
 def test_invalid_base_ref_handling(tmp_path):

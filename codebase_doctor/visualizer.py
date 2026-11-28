@@ -2,13 +2,13 @@
 Code Knowledge Graph Interactive Visualizer
 Generates interactive force-directed graphs using vis-network embedded in Streamlit.
 Visual node styling:
-- Ground Zero (Modified file/symbol) in Red (#ef4444)
-- Direct dependents (Depth 1) in Orange (#f97316)
-- Transitive dependents (Depth 2+) in Yellow (#eab308)
-- Surrounding components in Gray (#64748b)
+- Ground Zero (Modified file/symbol) in Crimson (#dc2626)
+- Direct dependents (Depth 1) in Amber/Orange (#ea580c)
+- Transitive dependents (Depth 2+) in Gold (#ca8a04)
+- Surrounding components in Slate (#64748b)
 
-Interactive features: physics layout, drag/pan/zoom, search filter, physics toggle, and
-rich tooltips with symbol names, language, lines, cyclomatic complexity, and risk flags.
+Interactive features: physics layout, drag/pan/zoom, O(1) search filter, physics toggle,
+and tooltips with symbol names, language, lines, cyclomatic complexity, and risk flags.
 """
 
 import html
@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 from codebase_doctor.graph import CodeGraph
-from codebase_doctor.models import ChangesetImpactReport, ImpactNode, ImpactReport, Symbol, SymbolType
+from codebase_doctor.models import ChangesetImpactReport, ImpactReport
 from codebase_doctor.repo_manager import RepoManager
 
 
@@ -25,45 +25,46 @@ class GraphVisualizer:
     """Renders interactive force-directed graph HTML for Codebase Doctor."""
 
     COLOR_GROUND_ZERO = {
-        "background": "#ef4444",
-        "border": "#b91c1c",
-        "highlight": {"background": "#f87171", "border": "#dc2626"},
-        "hover": {"background": "#f87171", "border": "#dc2626"},
+        "background": "#dc2626",
+        "border": "#991b1b",
+        "highlight": {"background": "#ef4444", "border": "#991b1b"},
+        "hover": {"background": "#ef4444", "border": "#991b1b"},
     }
     COLOR_DEPTH_1 = {
-        "background": "#f97316",
-        "border": "#c2410c",
-        "highlight": {"background": "#fb923c", "border": "#ea580c"},
-        "hover": {"background": "#fb923c", "border": "#ea580c"},
+        "background": "#ea580c",
+        "border": "#9a3412",
+        "highlight": {"background": "#f97316", "border": "#9a3412"},
+        "hover": {"background": "#f97316", "border": "#9a3412"},
     }
     COLOR_DEPTH_2_PLUS = {
-        "background": "#eab308",
-        "border": "#a16207",
-        "highlight": {"background": "#facc15", "border": "#ca8a04"},
-        "hover": {"background": "#facc15", "border": "#ca8a04"},
+        "background": "#ca8a04",
+        "border": "#854d0e",
+        "highlight": {"background": "#eab308", "border": "#854d0e"},
+        "hover": {"background": "#eab308", "border": "#854d0e"},
     }
     COLOR_SURROUNDING = {
         "background": "#64748b",
         "border": "#475569",
-        "highlight": {"background": "#94a3b8", "border": "#64748b"},
-        "hover": {"background": "#94a3b8", "border": "#64748b"},
+        "highlight": {"background": "#94a3b8", "border": "#334155"},
+        "hover": {"background": "#94a3b8", "border": "#334155"},
     }
 
     # Language color palette for global architecture view
     LANGUAGE_COLORS = {
-        "python": "#38bdf8",
-        "c": "#ec4899",
-        "cpp": "#f43f5e",
-        "c++": "#f43f5e",
-        "arduino/c++": "#10b981",
-        "javascript": "#f59e0b",
-        "typescript": "#6366f1",
+        "python": "#2563eb",
+        "c": "#be185d",
+        "cpp": "#dc2626",
+        "c++": "#dc2626",
+        "arduino": "#059669",
+        "arduino/c++": "#059669",
+        "javascript": "#d97706",
+        "typescript": "#4f46e5",
         "java": "#ea580c",
-        "go": "#06b6d4",
-        "rust": "#e11d48",
-        "sql": "#8b5cf6",
-        "shell": "#84cc16",
-        "config": "#a855f7",
+        "go": "#0891b2",
+        "rust": "#b91c1c",
+        "sql": "#7c3aed",
+        "shell": "#4d7c0f",
+        "config": "#64748b",
     }
 
     @classmethod
@@ -79,36 +80,120 @@ class GraphVisualizer:
         file_path: str = "",
         symbol_type: str = "Component",
     ) -> str:
-        """Constructs rich HTML content for node hover tooltip."""
-        risks_html = ""
+        """Constructs clean HTML content for node hover tooltips."""
         if risk_flags:
-            risk_items = "".join([f"<li style='color:#f87171; margin-bottom:2px;'>[!] {html.escape(r)}</li>" for r in risk_flags[:4]])
+            risk_items = "".join(
+                f"<li style='color:#b91c1c; margin-bottom:2px;'>{html.escape(r)}</li>"
+                for r in risk_flags[:4]
+            )
             if len(risk_flags) > 4:
-                risk_items += f"<li style='color:#94a3b8;'>+{len(risk_flags) - 4} more</li>"
+                risk_items += f"<li style='color:#64748b;'>+{len(risk_flags) - 4} more</li>"
             risks_html = f"<ul style='margin:4px 0 0 16px; padding:0;'>{risk_items}</ul>"
         else:
-            risks_html = "<span style='color:#4ade80;'>Clean (0 risk flags)</span>"
+            risks_html = "<span style='color:#15803d;'>Clean (0 risk flags)</span>"
+
+        comp_color = "#b91c1c" if complexity >= 10 else ("#b45309" if complexity >= 5 else "#15803d")
+        file_row = (
+            f'<div style="margin-bottom: 3px;"><span style="color: #475569; font-weight: 600;">File:</span> '
+            f'<code style="background:#f1f5f9; padding:1px 4px; border-radius:3px;">{html.escape(file_path)}</code></div>'
+            if file_path
+            else ""
+        )
 
         return f"""
-<div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', monospace; font-size: 12px; line-height: 1.5; color: #f8fafc;">
-    <div style="font-size: 14px; font-weight: bold; color: #38bdf8; border-bottom: 1px solid #334155; padding-bottom: 4px; margin-bottom: 6px;">
+<div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; font-size: 12px; line-height: 1.5; color: #0f172a;">
+    <div style="font-size: 13px; font-weight: 700; color: #0f172a; border-bottom: 1px solid #e2e8f0; padding-bottom: 4px; margin-bottom: 6px;">
         {html.escape(name)}
     </div>
     <div style="margin-bottom: 3px;">
-        <span style="color: #94a3b8; font-weight: 600;">Status:</span>
-        <span style="color: {role_color}; font-weight: bold; background: rgba(255,255,255,0.08); padding: 1px 6px; border-radius: 4px;">{html.escape(role)}</span>
+        <span style="color: #475569; font-weight: 600;">Status:</span>
+        <span style="color: {role_color}; font-weight: 600; background: #f1f5f9; padding: 1px 6px; border-radius: 4px;">{html.escape(role)}</span>
     </div>
-    <div style="margin-bottom: 3px;"><span style="color: #94a3b8; font-weight: 600;">Type:</span> {html.escape(symbol_type)}</div>
-    {f'<div style="margin-bottom: 3px;"><span style="color: #94a3b8; font-weight: 600;">File:</span> <code>{html.escape(file_path)}</code></div>' if file_path else ''}
-    <div style="margin-bottom: 3px;"><span style="color: #94a3b8; font-weight: 600;">Language:</span> {html.escape(language)}</div>
-    <div style="margin-bottom: 3px;"><span style="color: #94a3b8; font-weight: 600;">Lines:</span> {html.escape(lines_str)}</div>
-    <div style="margin-bottom: 4px;"><span style="color: #94a3b8; font-weight: 600;">Cyclomatic Complexity:</span> <b style="color: {'#f87171' if complexity >= 10 else ('#facc15' if complexity >= 5 else '#4ade80')};">{complexity}</b></div>
-    <div style="margin-top: 6px; border-top: 1px solid #1e293b; padding-top: 4px;">
-        <span style="color: #94a3b8; font-weight: 600;">Risk Flags:</span>
+    <div style="margin-bottom: 3px;"><span style="color: #475569; font-weight: 600;">Type:</span> {html.escape(symbol_type)}</div>
+    {file_row}
+    <div style="margin-bottom: 3px;"><span style="color: #475569; font-weight: 600;">Language:</span> {html.escape(language)}</div>
+    <div style="margin-bottom: 3px;"><span style="color: #475569; font-weight: 600;">Lines:</span> {html.escape(lines_str)}</div>
+    <div style="margin-bottom: 4px;"><span style="color: #475569; font-weight: 600;">Cyclomatic Complexity:</span> <b style="color: {comp_color};">{complexity}</b></div>
+    <div style="margin-top: 6px; border-top: 1px solid #e2e8f0; padding-top: 4px;">
+        <span style="color: #475569; font-weight: 600;">Risk Flags:</span>
         {risks_html}
     </div>
 </div>
         """.strip()
+
+    @classmethod
+    def _build_node_entry(
+        cls,
+        node_id: str,
+        label: str,
+        color: Dict[str, Any],
+        size: int,
+        shape: str,
+        tooltip_html: str,
+        border_width: int = 2,
+        font_size: int = 11,
+        font_color: Optional[str] = None,
+        bold: bool = False,
+        group: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Builds a uniform vis-network node dictionary."""
+        resolved_font_color = font_color or ("#ffffff" if shape == "box" else "#0f172a")
+        font_cfg: Dict[str, Any] = {
+            "color": resolved_font_color,
+            "face": "ui-monospace, SFMono-Regular, Menlo, monospace",
+            "size": font_size,
+        }
+        if bold:
+            font_cfg["bold"] = True
+
+        entry: Dict[str, Any] = {
+            "id": node_id,
+            "label": label,
+            "color": color,
+            "size": size,
+            "shape": shape,
+            "font": font_cfg,
+            "borderWidth": border_width,
+            "tooltipHtml": tooltip_html,
+        }
+        if group is not None:
+            entry["group"] = group
+        return entry
+
+    @classmethod
+    def _build_edge_entry(
+        cls,
+        edge_id: str,
+        source: str,
+        target: str,
+        label: str,
+        color: str = "#cbd5e1",
+        highlight_color: str = "#2563eb",
+        width: float = 1.2,
+        dashes: bool = False,
+        font_size: int = 9,
+    ) -> Dict[str, Any]:
+        """Builds a uniform vis-network edge dictionary."""
+        entry: Dict[str, Any] = {
+            "id": edge_id,
+            "from": source,
+            "to": target,
+            "label": label,
+            "color": {"color": color, "highlight": highlight_color, "hover": highlight_color},
+            "width": width,
+            "arrows": {"to": {"enabled": True, "scaleFactor": 0.75}},
+            "font": {
+                "color": "#64748b",
+                "size": font_size,
+                "face": "ui-monospace, SFMono-Regular, Menlo, monospace",
+                "align": "top",
+                "strokeWidth": 2,
+                "strokeColor": "#f8fafc",
+            },
+        }
+        if dashes:
+            entry["dashes"] = True
+        return entry
 
     @classmethod
     def generate_impact_graph_html(
@@ -121,10 +206,10 @@ class GraphVisualizer:
         """
         Generates an interactive force-directed graph HTML for a single-file or changeset impact report.
         Styling:
-        - Target / Modified components in RED (#ef4444, Ground Zero)
-        - Direct dependents in ORANGE (#f97316, Depth 1)
-        - Transitive dependents in YELLOW (#eab308, Depth 2+)
-        - Surrounding components in GRAY (#64748b)
+        - Target / Modified components in Crimson (#dc2626, Ground Zero)
+        - Direct dependents in Orange (#ea580c, Depth 1)
+        - Transitive dependents in Gold (#ca8a04, Depth 2+)
+        - Surrounding components in Slate (#64748b)
         """
         nodes_dict: Dict[str, Dict[str, Any]] = {}
         edges_list: List[Dict[str, Any]] = []
@@ -133,15 +218,13 @@ class GraphVisualizer:
         target_files = report.changed_files if is_changeset else ([report.target_file] if report.target_file else [])
         target_symbols = report.target_symbols or []
 
-        # 1. Ground Zero Nodes (Red)
         ground_zero_keys: Set[str] = set()
-
-        # Map risks by file
         risks_by_file: Dict[str, List[str]] = {}
         for r in getattr(report, "detailed_risks", []):
             rf = r.file_path.replace("\\", "/").lower()
             risks_by_file.setdefault(rf, []).append(f"[{r.severity.value}] {r.title}")
 
+        # 1. Ground Zero Nodes
         for tf in target_files:
             if not tf:
                 continue
@@ -164,7 +247,7 @@ class GraphVisualizer:
             tooltip_html = cls._build_node_tooltip(
                 name=Path(norm_tf).name,
                 role="Ground Zero (Modified File)",
-                role_color="#ef4444",
+                role_color="#dc2626",
                 language=lang,
                 lines_str=lines_str,
                 complexity=max_comp,
@@ -172,20 +255,20 @@ class GraphVisualizer:
                 file_path=norm_tf,
                 symbol_type="File / Module",
             )
+            nodes_dict[norm_tf] = cls._build_node_entry(
+                node_id=norm_tf,
+                label=Path(norm_tf).name,
+                color=cls.COLOR_GROUND_ZERO,
+                size=28,
+                shape="box",
+                tooltip_html=tooltip_html,
+                border_width=2,
+                font_size=12,
+                font_color="#ffffff",
+                bold=True,
+                group="ground_zero",
+            )
 
-            nodes_dict[norm_tf] = {
-                "id": norm_tf,
-                "label": f"● {Path(norm_tf).name}",
-                "color": cls.COLOR_GROUND_ZERO,
-                "size": 30,
-                "shape": "box",
-                "font": {"color": "#ffffff", "face": "monospace", "size": 13, "bold": True},
-                "borderWidth": 3,
-                "tooltipHtml": tooltip_html,
-                "group": "ground_zero",
-            }
-
-        # Add explicitly targeted symbol as Ground Zero if single-target symbol analysis
         if not is_changeset and target_symbols:
             primary_sym_name = target_symbols[0]
             if primary_sym_name and not primary_sym_name.startswith("__") and primary_sym_name.lower() not in ground_zero_keys:
@@ -195,7 +278,7 @@ class GraphVisualizer:
                 tooltip_html = cls._build_node_tooltip(
                     name=primary_sym_name,
                     role="Ground Zero (Modified Symbol)",
-                    role_color="#ef4444",
+                    role_color="#dc2626",
                     language=sym.language if sym else "Code",
                     lines_str=f"{sym.line_start}-{sym.line_end} ({sym.line_end - sym.line_start + 1} lines)" if sym else "-",
                     complexity=sym.complexity if sym else 1,
@@ -203,19 +286,20 @@ class GraphVisualizer:
                     file_path=sym_file,
                     symbol_type=sym.symbol_type.value if sym else "Symbol",
                 )
-                nodes_dict[primary_sym_name] = {
-                    "id": primary_sym_name,
-                    "label": f"● {primary_sym_name}",
-                    "color": cls.COLOR_GROUND_ZERO,
-                    "size": 26,
-                    "shape": "dot",
-                    "font": {"color": "#ffffff", "face": "monospace", "size": 12, "bold": True},
-                    "borderWidth": 3,
-                    "tooltipHtml": tooltip_html,
-                    "group": "ground_zero",
-                }
+                nodes_dict[primary_sym_name] = cls._build_node_entry(
+                    node_id=primary_sym_name,
+                    label=primary_sym_name,
+                    color=cls.COLOR_GROUND_ZERO,
+                    size=25,
+                    shape="dot",
+                    tooltip_html=tooltip_html,
+                    border_width=2,
+                    font_size=12,
+                    bold=True,
+                    group="ground_zero",
+                )
 
-        # 2. Downstream Impacted Nodes (Depth 1 in Orange, Depth 2+ in Yellow)
+        # 2. Downstream Impacted Nodes
         impacted_keys: Set[str] = set(ground_zero_keys)
 
         for comp in report.affected_components:
@@ -237,20 +321,18 @@ class GraphVisualizer:
 
             depth = comp.depth
             is_depth_1 = depth == 1
-
             color = cls.COLOR_DEPTH_1 if is_depth_1 else cls.COLOR_DEPTH_2_PLUS
             role_label = "Direct Dependent (Depth 1)" if is_depth_1 else f"Transitive Dependent (Depth {depth})"
-            role_color = "#f97316" if is_depth_1 else "#eab308"
+            role_color = "#ea580c" if is_depth_1 else "#ca8a04"
             group_name = "depth_1" if is_depth_1 else "depth_2_plus"
-            size = 24 if is_depth_1 else 20
-            badge = "1°" if is_depth_1 else "2°+"
+            size = 22 if is_depth_1 else 18
+            badge = "1°" if is_depth_1 else f"{depth}°"
 
             sym = graph.get_symbol(name)
             sym_file = comp.file_path or (sym.file_path if sym else "")
             lang = (sym.language if sym else "") or RepoManager.detect_language(sym_file)
             lines_str = f"{sym.line_start}-{sym.line_end} ({sym.line_end - sym.line_start + 1} lines)" if sym else "File Module"
             comp_score = sym.complexity if sym else 1
-
             comp_risks = risks_by_file.get(sym_file.replace("\\", "/").lower(), [])
 
             tooltip_html = cls._build_node_tooltip(
@@ -264,20 +346,18 @@ class GraphVisualizer:
                 file_path=sym_file,
                 symbol_type=comp.symbol_type.value if hasattr(comp.symbol_type, "value") else str(comp.symbol_type),
             )
+            nodes_dict[name] = cls._build_node_entry(
+                node_id=name,
+                label=f"{badge} {name}",
+                color=color,
+                size=size,
+                shape="dot",
+                tooltip_html=tooltip_html,
+                border_width=2,
+                font_size=11,
+                group=group_name,
+            )
 
-            nodes_dict[name] = {
-                "id": name,
-                "label": f"{badge} {name}",
-                "color": color,
-                "size": size,
-                "shape": "dot",
-                "font": {"color": "#f8fafc", "face": "monospace", "size": 11},
-                "borderWidth": 2,
-                "tooltipHtml": tooltip_html,
-                "group": group_name,
-            }
-
-        # Also add affected files if not represented by a component
         for af in report.affected_files:
             norm_af = af.replace("\\", "/")
             stem = Path(norm_af).stem.lower()
@@ -289,7 +369,7 @@ class GraphVisualizer:
             tooltip_html = cls._build_node_tooltip(
                 name=Path(norm_af).name,
                 role="Impacted Downstream File",
-                role_color="#f97316",
+                role_color="#ea580c",
                 language=RepoManager.detect_language(norm_af),
                 lines_str="File Module",
                 complexity=1,
@@ -297,23 +377,22 @@ class GraphVisualizer:
                 file_path=norm_af,
                 symbol_type="File",
             )
-            nodes_dict[norm_af] = {
-                "id": norm_af,
-                "label": f"○ {Path(norm_af).name}",
-                "color": cls.COLOR_DEPTH_1,
-                "size": 22,
-                "shape": "box",
-                "font": {"color": "#f8fafc", "face": "monospace", "size": 11},
-                "borderWidth": 2,
-                "tooltipHtml": tooltip_html,
-                "group": "depth_1",
-            }
+            nodes_dict[norm_af] = cls._build_node_entry(
+                node_id=norm_af,
+                label=Path(norm_af).name,
+                color=cls.COLOR_DEPTH_1,
+                size=20,
+                shape="box",
+                tooltip_html=tooltip_html,
+                border_width=2,
+                font_size=11,
+                font_color="#ffffff",
+                group="depth_1",
+            )
 
-        # 3. Surrounding Components (Gray)
-        # Find immediate internal neighbors of ground_zero and impacted nodes
+        # 3. Surrounding Internal Components
         surrounding_count = 0
         max_surrounding = 20
-
         active_node_ids = list(nodes_dict.keys())
         for nid in active_node_ids:
             if surrounding_count >= max_surrounding:
@@ -334,15 +413,13 @@ class GraphVisualizer:
                 n_short = clean_n.split(".")[-1]
                 n_norm = n_short.replace("_", "").lower()
 
-                # Filter out standard library or external non-codebase symbols (e.g. typing.Any, builtins)
                 sym = graph.get_symbol(neighbor)
                 f_path = sym.file_path if sym else clean_n
                 is_internal_file = clean_n in graph.file_level_graph.nodes or f_path in graph.file_level_graph.nodes
-                is_internal_symbol = sym is not None or neighbor in graph.symbols_by_name
+                is_internal_symbol = neighbor in graph.symbols_by_name or (sym is not None and sym.qualified_name == neighbor)
                 if not is_internal_file and not is_internal_symbol:
                     continue
 
-                # Filter out anything already tracked in ground zero or impacted sets
                 if (
                     clean_n in nodes_dict
                     or n_short in nodes_dict
@@ -356,6 +433,7 @@ class GraphVisualizer:
                 display_name = sym.name if sym else Path(clean_n).name
                 if (
                     display_name.startswith("__")
+                    or RepoManager.is_test_file(f_path)
                     or "test" in display_name.lower()
                     or display_name.lower() in ("any", "dict", "list", "optional", "union", "tuple", "set")
                 ):
@@ -365,7 +443,7 @@ class GraphVisualizer:
                 tooltip_html = cls._build_node_tooltip(
                     name=display_name,
                     role="Surrounding Component (Context)",
-                    role_color="#94a3b8",
+                    role_color="#475569",
                     language=lang,
                     lines_str=f"{sym.line_start}-{sym.line_end}" if sym else "-",
                     complexity=sym.complexity if sym else 1,
@@ -373,29 +451,27 @@ class GraphVisualizer:
                     file_path=f_path,
                     symbol_type=sym.symbol_type.value if sym else "Module",
                 )
-
-                nodes_dict[display_name] = {
-                    "id": display_name,
-                    "label": display_name,
-                    "color": cls.COLOR_SURROUNDING,
-                    "size": 14,
-                    "shape": "dot",
-                    "font": {"color": "#94a3b8", "face": "monospace", "size": 10},
-                    "borderWidth": 1,
-                    "tooltipHtml": tooltip_html,
-                    "group": "surrounding",
-                }
+                nodes_dict[display_name] = cls._build_node_entry(
+                    node_id=display_name,
+                    label=display_name,
+                    color=cls.COLOR_SURROUNDING,
+                    size=14,
+                    shape="dot",
+                    tooltip_html=tooltip_html,
+                    border_width=1,
+                    font_size=10,
+                    font_color="#475569",
+                    group="surrounding",
+                )
                 impacted_keys.add(display_name.lower())
                 impacted_keys.add(display_name.replace("_", "").lower())
                 surrounding_count += 1
 
-        # 4. Build Directed Edges
+        # 4. Directed Edges
         edge_id = 0
         seen_edges: Set[Tuple[str, str]] = set()
-
-        # Build mapping from symbol names, modules, and file stems to nodes_dict node ID
         node_lookup: Dict[str, str] = {}
-        for nid, ndata in nodes_dict.items():
+        for nid in nodes_dict:
             node_lookup[nid.lower()] = nid
             node_lookup[Path(nid).name.lower()] = nid
             node_lookup[Path(nid).stem.lower()] = nid
@@ -419,56 +495,43 @@ class GraphVisualizer:
                 return node_lookup[k_stem]
             return None
 
-        # Collect edges from symbol graph
+        active_groups = ("ground_zero", "depth_1", "depth_2_plus")
         for u, v, data in graph.graph.edges(data=True):
             src = _resolve_to_node_id(u)
             tgt = _resolve_to_node_id(v)
-
             if src and tgt and src != tgt and (src, tgt) not in seen_edges:
                 seen_edges.add((src, tgt))
                 edge_id += 1
-                edge_type = data.get("edge_type", "CALLS")
-
-                is_active_path = (
-                    nodes_dict[src].get("group") in ("ground_zero", "depth_1", "depth_2_plus")
-                    and nodes_dict[tgt].get("group") in ("ground_zero", "depth_1", "depth_2_plus")
+                is_active = nodes_dict[src].get("group") in active_groups and nodes_dict[tgt].get("group") in active_groups
+                edges_list.append(
+                    cls._build_edge_entry(
+                        edge_id=f"e{edge_id}",
+                        source=src,
+                        target=tgt,
+                        label=data.get("edge_type", "CALLS"),
+                        color="#ea580c" if is_active else "#cbd5e1",
+                        width=2.2 if is_active else 1.0,
+                    )
                 )
 
-                edges_list.append({
-                    "id": f"e{edge_id}",
-                    "from": src,
-                    "to": tgt,
-                    "label": edge_type,
-                    "color": {"color": "#f97316" if is_active_path else "#334155", "highlight": "#38bdf8", "hover": "#38bdf8"},
-                    "width": 2.5 if is_active_path else 1.0,
-                    "arrows": {"to": {"enabled": True, "scaleFactor": 0.8}},
-                    "font": {"color": "#64748b", "size": 9, "face": "monospace", "align": "top"},
-                })
-
-        # Collect edges from file-level graph
         for u, v, data in graph.file_level_graph.edges(data=True):
             src = _resolve_to_node_id(u)
             tgt = _resolve_to_node_id(v)
-
             if src and tgt and src != tgt and (src, tgt) not in seen_edges:
                 seen_edges.add((src, tgt))
                 edge_id += 1
-                is_active_path = (
-                    nodes_dict[src].get("group") in ("ground_zero", "depth_1", "depth_2_plus")
-                    and nodes_dict[tgt].get("group") in ("ground_zero", "depth_1", "depth_2_plus")
+                is_active = nodes_dict[src].get("group") in active_groups and nodes_dict[tgt].get("group") in active_groups
+                edges_list.append(
+                    cls._build_edge_entry(
+                        edge_id=f"e{edge_id}",
+                        source=src,
+                        target=tgt,
+                        label=data.get("relation", "IMPORTS"),
+                        color="#ea580c" if is_active else "#cbd5e1",
+                        width=2.2 if is_active else 1.0,
+                    )
                 )
-                edges_list.append({
-                    "id": f"e{edge_id}",
-                    "from": src,
-                    "to": tgt,
-                    "label": data.get("relation", "IMPORTS"),
-                    "color": {"color": "#f97316" if is_active_path else "#334155", "highlight": "#38bdf8"},
-                    "width": 2.5 if is_active_path else 1.0,
-                    "arrows": {"to": {"enabled": True, "scaleFactor": 0.8}},
-                    "font": {"color": "#64748b", "size": 9, "face": "monospace", "align": "top"},
-                })
 
-        # Connect any isolated impacted components to their actual dependency target using dependency_path
         connected_nodes = {e["from"] for e in edges_list}.union({e["to"] for e in edges_list})
         gz_nodes = [nid for nid, d in nodes_dict.items() if d.get("group") == "ground_zero"]
 
@@ -491,23 +554,22 @@ class GraphVisualizer:
             if target_cand and (nid, target_cand) not in seen_edges and nid != target_cand:
                 seen_edges.add((nid, target_cand))
                 edge_id += 1
-                edges_list.append({
-                    "id": f"e_path_{edge_id}",
-                    "from": nid,
-                    "to": target_cand,
-                    "label": "DEPENDS_ON",
-                    "color": {"color": "#f97316", "highlight": "#38bdf8"},
-                    "width": 2.0,
-                    "dashes": True,
-                    "arrows": {"to": {"enabled": True, "scaleFactor": 0.8}},
-                    "font": {"color": "#64748b", "size": 9, "face": "monospace", "align": "top"},
-                })
+                edges_list.append(
+                    cls._build_edge_entry(
+                        edge_id=f"e_path_{edge_id}",
+                        source=nid,
+                        target=target_cand,
+                        label="DEPENDS_ON",
+                        color="#ea580c",
+                        width=1.8,
+                        dashes=True,
+                    )
+                )
                 connected_nodes.add(nid)
                 connected_nodes.add(target_cand)
 
-        nodes_data_list = list(nodes_dict.values())
         return cls._render_vis_canvas(
-            nodes=nodes_data_list,
+            nodes=list(nodes_dict.values()),
             edges=edges_list,
             height=height,
             title=title or "Interactive Blast Radius Force-Directed Graph",
@@ -521,28 +583,21 @@ class GraphVisualizer:
         height: int = 650,
         max_nodes: int = 60,
     ) -> str:
-        """Generates an interactive force-directed architecture graph of the full codebase."""
+        """Generates an interactive force-directed architecture graph of defined internal symbols and modules."""
         nodes_dict: Dict[str, Dict[str, Any]] = {}
         edges_list: List[Dict[str, Any]] = []
 
-        pagerank = graph.compute_pagerank()
-
-        # Sort symbols by PageRank centrality
-        sorted_syms = sorted(
-            graph.symbols_by_name.values(),
-            key=lambda s: pagerank.get(s.qualified_name, 0.0),
-            reverse=True,
-        )
-
-        for s in sorted_syms[:max_nodes]:
-            clean_name = s.name
-            if clean_name.startswith("__") or "test" in clean_name.lower():
+        top_symbols = graph.get_top_symbols(limit=max_nodes * 2, exclude_tests=True)
+        added_symbols = 0
+        for s, pr_score in top_symbols:
+            if added_symbols >= max_nodes:
+                break
+            if s.name.startswith("__"):
                 continue
 
             lang = s.language.lower()
-            lang_color = cls.LANGUAGE_COLORS.get(lang, "#38bdf8")
-            pr_score = pagerank.get(s.qualified_name, 0.01)
-            node_size = int(max(14, min(36, 12 + pr_score * 300)))
+            lang_color = cls.LANGUAGE_COLORS.get(lang, "#2563eb")
+            node_size = int(max(14, min(34, 12 + pr_score * 300)))
 
             tooltip_html = cls._build_node_tooltip(
                 name=s.name,
@@ -555,51 +610,55 @@ class GraphVisualizer:
                 file_path=s.file_path,
                 symbol_type=s.symbol_type.value,
             )
-
-            nodes_dict[s.qualified_name] = {
-                "id": s.qualified_name,
-                "label": s.name,
-                "color": {
+            nodes_dict[s.qualified_name] = cls._build_node_entry(
+                node_id=s.qualified_name,
+                label=s.name,
+                color={
                     "background": lang_color,
-                    "border": "#1e293b",
-                    "highlight": {"background": "#ffffff", "border": lang_color},
+                    "border": "#334155",
+                    "highlight": {"background": "#1d4ed8", "border": "#0f172a"},
                 },
-                "size": node_size,
-                "shape": "dot",
-                "font": {"color": "#f8fafc", "face": "monospace", "size": 11},
-                "borderWidth": 2,
-                "tooltipHtml": tooltip_html,
-            }
+                size=node_size,
+                shape="dot",
+                tooltip_html=tooltip_html,
+                border_width=2,
+                font_size=11,
+            )
+            added_symbols += 1
 
-        # Add file nodes
-        for f in graph.file_level_graph.nodes:
+        for f in sorted(graph.file_level_graph.nodes):
             clean_f = f.replace("\\", "/")
-            if clean_f not in nodes_dict and not Path(clean_f).stem.startswith("__"):
-                lang = RepoManager.detect_language(clean_f).lower()
-                lang_color = cls.LANGUAGE_COLORS.get(lang, "#64748b")
-                tooltip_html = cls._build_node_tooltip(
-                    name=Path(clean_f).name,
-                    role="File Module",
-                    role_color=lang_color,
-                    language=RepoManager.detect_language(clean_f),
-                    lines_str="File Module",
-                    complexity=1,
-                    risk_flags=[],
-                    file_path=clean_f,
-                    symbol_type="File",
-                )
-                nodes_dict[clean_f] = {
-                    "id": clean_f,
-                    "label": Path(clean_f).name,
-                    "color": {"background": lang_color, "border": "#334155"},
-                    "size": 18,
-                    "shape": "box",
-                    "font": {"color": "#ffffff", "face": "monospace", "size": 10},
-                    "borderWidth": 1,
-                    "tooltipHtml": tooltip_html,
-                }
+            if (
+                clean_f in nodes_dict
+                or Path(clean_f).stem.startswith("__")
+                or RepoManager.is_test_file(clean_f)
+            ):
+                continue
+            lang = RepoManager.detect_language(clean_f).lower()
+            lang_color = cls.LANGUAGE_COLORS.get(lang, "#64748b")
+            tooltip_html = cls._build_node_tooltip(
+                name=Path(clean_f).name,
+                role="File Module",
+                role_color=lang_color,
+                language=RepoManager.detect_language(clean_f),
+                lines_str="File Module",
+                complexity=1,
+                risk_flags=[],
+                file_path=clean_f,
+                symbol_type="File",
+            )
+            nodes_dict[clean_f] = cls._build_node_entry(
+                node_id=clean_f,
+                label=Path(clean_f).name,
+                color={"background": lang_color, "border": "#334155"},
+                size=17,
+                shape="box",
+                tooltip_html=tooltip_html,
+                border_width=1,
+                font_size=10,
+                font_color="#ffffff",
+            )
 
-        # Build edges
         edge_id = 0
         seen_edges: Set[Tuple[str, str]] = set()
         node_keys = set(nodes_dict.keys())
@@ -608,16 +667,17 @@ class GraphVisualizer:
             if u in node_keys and v in node_keys and u != v and (u, v) not in seen_edges:
                 seen_edges.add((u, v))
                 edge_id += 1
-                edges_list.append({
-                    "id": f"e{edge_id}",
-                    "from": u,
-                    "to": v,
-                    "label": data.get("edge_type", "CALLS"),
-                    "color": {"color": "#334155", "highlight": "#38bdf8"},
-                    "width": 1.2,
-                    "arrows": {"to": {"enabled": True, "scaleFactor": 0.8}},
-                    "font": {"color": "#64748b", "size": 8, "face": "monospace"},
-                })
+                edges_list.append(
+                    cls._build_edge_entry(
+                        edge_id=f"e{edge_id}",
+                        source=u,
+                        target=v,
+                        label=data.get("edge_type", "CALLS"),
+                        color="#94a3b8",
+                        width=1.2,
+                        font_size=8,
+                    )
+                )
 
         for u, v, data in graph.file_level_graph.edges(data=True):
             u_c = u.replace("\\", "/")
@@ -625,22 +685,23 @@ class GraphVisualizer:
             if u_c in node_keys and v_c in node_keys and u_c != v_c and (u_c, v_c) not in seen_edges:
                 seen_edges.add((u_c, v_c))
                 edge_id += 1
-                edges_list.append({
-                    "id": f"e{edge_id}",
-                    "from": u_c,
-                    "to": v_c,
-                    "label": data.get("relation", "IMPORTS"),
-                    "color": {"color": "#475569", "highlight": "#38bdf8"},
-                    "width": 1.5,
-                    "arrows": {"to": {"enabled": True, "scaleFactor": 0.8}},
-                    "font": {"color": "#64748b", "size": 8, "face": "monospace"},
-                })
+                edges_list.append(
+                    cls._build_edge_entry(
+                        edge_id=f"e{edge_id}",
+                        source=u_c,
+                        target=v_c,
+                        label=data.get("relation", "IMPORTS"),
+                        color="#64748b",
+                        width=1.5,
+                        font_size=8,
+                    )
+                )
 
         return cls._render_vis_canvas(
             nodes=list(nodes_dict.values()),
             edges=edges_list,
             height=height,
-            title="Complete Architecture Knowledge Graph (PageRank Weighted)",
+            title="Architecture Knowledge Graph (PageRank Weighted)",
             show_legend=False,
         )
 
@@ -653,7 +714,7 @@ class GraphVisualizer:
         title: str,
         show_legend: bool = True,
     ) -> str:
-        """Assembles complete standalone HTML document with vis-network canvas, controls, and tooltip overlay."""
+        """Assembles standalone light-neutral HTML document with vis-network canvas and O(1) lookup controls."""
         nodes_json = json.dumps(nodes)
         edges_json = json.dumps(edges)
 
@@ -661,11 +722,11 @@ class GraphVisualizer:
         if show_legend:
             legend_html = """
             <div class="legend-bar">
-                <span class="legend-title">Blast Radius Styling:</span>
+                <span class="legend-title">Impact Tiers:</span>
                 <span class="legend-item"><span class="dot red"></span> Ground Zero (Modified)</span>
-                <span class="legend-item"><span class="dot orange"></span> Depth 1 (Direct Dependent)</span>
-                <span class="legend-item"><span class="dot yellow"></span> Depth 2+ (Transitive Dependent)</span>
-                <span class="legend-item"><span class="dot gray"></span> Surrounding Components</span>
+                <span class="legend-item"><span class="dot orange"></span> Depth 1 (Direct)</span>
+                <span class="legend-item"><span class="dot yellow"></span> Depth 2+ (Transitive)</span>
+                <span class="legend-item"><span class="dot gray"></span> Surrounding</span>
             </div>
             """
 
@@ -674,7 +735,6 @@ class GraphVisualizer:
 <head>
     <meta charset="utf-8">
     <title>{html.escape(title)}</title>
-    <!-- Primary and fallback CDNs for vis-network -->
     <script type="text/javascript" src="https://unpkg.com/vis-network@9.1.9/standalone/umd/vis-network.min.js"></script>
     <script type="text/javascript">
         if (typeof vis === "undefined") {{
@@ -684,8 +744,8 @@ class GraphVisualizer:
     <style>
         * {{ box-sizing: border-box; margin: 0; padding: 0; }}
         body {{
-            background: #0b1120;
-            color: #f8fafc;
+            background: #f8fafc;
+            color: #0f172a;
             font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
             overflow: hidden;
             width: 100%;
@@ -696,8 +756,8 @@ class GraphVisualizer:
             width: 100%;
             height: 100%;
             position: relative;
-            background: radial-gradient(circle at 50% 50%, #1e293b 0%, #0b1120 100%);
-            border: 1px solid #1e293b;
+            background: #f8fafc;
+            border: 1px solid #e2e8f0;
             border-radius: 8px;
             overflow: hidden;
         }}
@@ -705,7 +765,6 @@ class GraphVisualizer:
             width: 100%;
             height: 100%;
         }}
-        /* Top Control Bar */
         .controls-bar {{
             position: absolute;
             top: 10px;
@@ -725,37 +784,35 @@ class GraphVisualizer:
             pointer-events: auto;
         }}
         .search-input {{
-            background: rgba(15, 23, 42, 0.85);
-            border: 1px solid #334155;
-            color: #f8fafc;
+            background: #ffffff;
+            border: 1px solid #cbd5e1;
+            color: #0f172a;
             font-size: 12px;
             padding: 6px 12px;
             border-radius: 6px;
             outline: none;
-            width: 180px;
-            backdrop-filter: blur(8px);
-            transition: all 0.2s;
+            width: 190px;
+            transition: border-color 0.15s, width 0.15s;
         }}
         .search-input:focus {{
-            border-color: #38bdf8;
-            box-shadow: 0 0 8px rgba(56, 189, 248, 0.4);
-            width: 220px;
+            border-color: #2563eb;
+            box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.15);
+            width: 230px;
         }}
         .btn {{
-            background: rgba(30, 41, 59, 0.85);
-            border: 1px solid #475569;
-            color: #f8fafc;
+            background: #ffffff;
+            border: 1px solid #cbd5e1;
+            color: #0f172a;
             font-size: 12px;
             padding: 6px 10px;
             border-radius: 6px;
             cursor: pointer;
-            backdrop-filter: blur(8px);
-            transition: background 0.2s;
+            transition: background 0.15s, border-color 0.15s;
             user-select: none;
         }}
         .btn:hover {{
-            background: #334155;
-            border-color: #38bdf8;
+            background: #f1f5f9;
+            border-color: #94a3b8;
         }}
         .legend-bar {{
             position: absolute;
@@ -764,36 +821,34 @@ class GraphVisualizer:
             display: flex;
             align-items: center;
             gap: 14px;
-            background: rgba(15, 23, 42, 0.85);
+            background: rgba(255, 255, 255, 0.94);
             padding: 6px 14px;
             border-radius: 6px;
-            border: 1px solid #1e293b;
+            border: 1px solid #e2e8f0;
+            color: #334155;
             font-size: 11px;
-            backdrop-filter: blur(8px);
             z-index: 10;
             pointer-events: auto;
         }}
-        .legend-title {{ font-weight: bold; color: #94a3b8; }}
+        .legend-title {{ font-weight: 600; color: #0f172a; }}
         .legend-item {{ display: flex; align-items: center; gap: 5px; }}
         .dot {{ width: 10px; height: 10px; border-radius: 50%; display: inline-block; }}
-        .dot.red {{ background: #ef4444; box-shadow: 0 0 6px #ef4444; }}
-        .dot.orange {{ background: #f97316; box-shadow: 0 0 6px #f97316; }}
-        .dot.yellow {{ background: #eab308; box-shadow: 0 0 6px #eab308; }}
+        .dot.red {{ background: #dc2626; }}
+        .dot.orange {{ background: #ea580c; }}
+        .dot.yellow {{ background: #ca8a04; }}
         .dot.gray {{ background: #64748b; }}
 
-        /* Floating Tooltip */
         #custom-tooltip {{
             position: absolute;
             display: none;
-            background: rgba(15, 23, 42, 0.96);
-            border: 1px solid #38bdf8;
+            background: #ffffff;
+            border: 1px solid #cbd5e1;
             border-radius: 8px;
             padding: 10px 14px;
-            box-shadow: 0 10px 25px rgba(0, 0, 0, 0.7);
+            box-shadow: 0 8px 20px rgba(15, 23, 42, 0.12);
             pointer-events: none;
             z-index: 100;
             max-width: 340px;
-            backdrop-filter: blur(12px);
         }}
     </style>
 </head>
@@ -806,7 +861,7 @@ class GraphVisualizer:
             <div class="controls-right">
                 <button id="btn-physics" class="btn" title="Toggle physics simulation">Pause Physics</button>
                 <button id="btn-zoom-in" class="btn" title="Zoom In">+</button>
-                <button id="btn-zoom-out" class="btn" title="Zoom Out">−</button>
+                <button id="btn-zoom-out" class="btn" title="Zoom Out">-</button>
                 <button id="btn-fit" class="btn" title="Fit to Screen">Fit View</button>
             </div>
         </div>
@@ -822,6 +877,11 @@ class GraphVisualizer:
             var rawNodes = {nodes_json};
             var rawEdges = {edges_json};
 
+            var nodeById = {{}};
+            for (var i = 0; i < rawNodes.length; i++) {{
+                nodeById[rawNodes[i].id] = rawNodes[i];
+            }}
+
             var container = document.getElementById("network-canvas");
             var tooltipEl = document.getElementById("custom-tooltip");
             var searchInput = document.getElementById("node-search");
@@ -831,21 +891,19 @@ class GraphVisualizer:
             var fitBtn = document.getElementById("btn-fit");
 
             if (!rawNodes || rawNodes.length === 0) {{
-                container.innerHTML = '<div style="display:flex;justify-content:center;align-items:center;height:100%;color:#94a3b8;flex-direction:column;font-size:13px;padding:20px;text-align:center;">' +
-                    '<span style="font-size:24px;margin-bottom:8px;color:#38bdf8;">◈</span>' +
-                    '<h4 style="color:#38bdf8;margin-bottom:6px;">No Components in Graph</h4>' +
-                    '<p style="color:#64748b;">The working tree is clean or no modified/dependent components were detected.</p>' +
+                container.innerHTML = '<div style="display:flex;justify-content:center;align-items:center;height:100%;color:#475569;flex-direction:column;font-size:13px;padding:20px;text-align:center;">' +
+                    '<h4 style="color:#0f172a;margin-bottom:6px;">No Components in Graph</h4>' +
+                    '<p style="color:#64748b;">No modified or impacted components were detected.</p>' +
                     '</div>';
                 return;
             }}
 
             if (typeof vis === "undefined") {{
-                // Fallback rendering if CDN is unavailable
-                container.innerHTML = '<div style="display:flex;justify-content:center;align-items:center;height:100%;color:#94a3b8;flex-direction:column;">' +
-                    '<h3 style="color:#38bdf8;margin-bottom:8px;">Interactive Knowledge Graph (' + rawNodes.length + ' nodes, ' + rawEdges.length + ' edges)</h3>' +
-                    '<p>Ground Zero: <b style="color:#ef4444;">' + rawNodes.filter(function(n){{return n.group==='ground_zero';}}).length + '</b> | ' +
-                    'Depth 1: <b style="color:#f97316;">' + rawNodes.filter(function(n){{return n.group==='depth_1';}}).length + '</b> | ' +
-                    'Depth 2+: <b style="color:#eab308;">' + rawNodes.filter(function(n){{return n.group==='depth_2_plus';}}).length + '</b></p>' +
+                container.innerHTML = '<div style="display:flex;justify-content:center;align-items:center;height:100%;color:#475569;flex-direction:column;text-align:center;padding:20px;">' +
+                    '<h3 style="color:#0f172a;margin-bottom:8px;">Knowledge Graph (' + rawNodes.length + ' nodes, ' + rawEdges.length + ' edges)</h3>' +
+                    '<p>Ground Zero: <b style="color:#dc2626;">' + rawNodes.filter(function(n){{return n.group==='ground_zero';}}).length + '</b> | ' +
+                    'Depth 1: <b style="color:#ea580c;">' + rawNodes.filter(function(n){{return n.group==='depth_1';}}).length + '</b> | ' +
+                    'Depth 2+: <b style="color:#ca8a04;">' + rawNodes.filter(function(n){{return n.group==='depth_2_plus';}}).length + '</b></p>' +
                     '</div>';
                 return;
             }}
@@ -861,8 +919,8 @@ class GraphVisualizer:
             var options = {{
                 nodes: {{
                     borderWidth: 2,
-                    shadow: {{ enabled: true, color: 'rgba(0,0,0,0.5)', size: 10, x: 2, y: 2 }},
-                    font: {{ color: '#f8fafc', face: 'monospace', size: 11 }}
+                    shadow: {{ enabled: true, color: 'rgba(15,23,42,0.08)', size: 6, x: 1, y: 2 }},
+                    font: {{ color: '#0f172a', face: 'ui-monospace, SFMono-Regular, Menlo, monospace', size: 11 }}
                 }},
                 edges: {{
                     smooth: {{ type: 'cubicBezier', forceDirection: 'none', roundness: 0.2 }},
@@ -898,14 +956,12 @@ class GraphVisualizer:
             var network = new vis.Network(container, data, options);
             var physicsRunning = true;
 
-            // Physics toggle
             physicsBtn.addEventListener("click", function() {{
                 physicsRunning = !physicsRunning;
                 network.setOptions({{ physics: {{ enabled: physicsRunning }} }});
                 physicsBtn.textContent = physicsRunning ? "Pause Physics" : "Resume Physics";
             }});
 
-            // Zoom and Fit controls
             zoomInBtn.addEventListener("click", function() {{
                 var scale = network.getScale();
                 network.moveTo({{ scale: scale * 1.3, animation: {{ duration: 200 }} }});
@@ -918,17 +974,19 @@ class GraphVisualizer:
                 network.fit({{ animation: {{ duration: 400, easingFunction: 'easeInOutQuad' }} }});
             }});
 
-            // Search Filter
             searchInput.addEventListener("input", function(e) {{
                 var q = e.target.value.trim().toLowerCase();
+                var updates = [];
                 if (!q) {{
-                    // Reset styling
                     nodesDataSet.forEach(function(node) {{
-                        var orig = rawNodes.find(function(rn) {{ return rn.id === node.id; }});
+                        var orig = nodeById[node.id];
                         if (orig) {{
-                            nodesDataSet.update({{ id: node.id, color: orig.color, opacity: 1.0 }});
+                            updates.push({{ id: node.id, color: orig.color, opacity: 1.0 }});
                         }}
                     }});
+                    if (updates.length > 0) {{
+                        nodesDataSet.update(updates);
+                    }}
                     return;
                 }}
 
@@ -936,20 +994,25 @@ class GraphVisualizer:
                 nodesDataSet.forEach(function(node) {{
                     var label = (node.label || "").toLowerCase();
                     var idStr = String(node.id).toLowerCase();
+                    var orig = nodeById[node.id];
                     if (label.indexOf(q) !== -1 || idStr.indexOf(q) !== -1) {{
                         matchedId = node.id;
-                        nodesDataSet.update({{
+                        updates.push({{
                             id: node.id,
-                            color: {{ background: '#38bdf8', border: '#ffffff' }},
+                            color: {{ background: '#2563eb', border: '#1d4ed8' }},
                             opacity: 1.0
                         }});
                     }} else {{
-                        nodesDataSet.update({{
+                        updates.push({{
                             id: node.id,
+                            color: orig ? orig.color : node.color,
                             opacity: 0.25
                         }});
                     }}
                 }});
+                if (updates.length > 0) {{
+                    nodesDataSet.update(updates);
+                }}
 
                 if (matchedId) {{
                     network.focus(matchedId, {{
@@ -959,7 +1022,6 @@ class GraphVisualizer:
                 }}
             }});
 
-            // Hover Tooltip Interactions
             network.on("hoverNode", function(params) {{
                 var nodeId = params.node;
                 var nodeData = nodesDataSet.get(nodeId);
@@ -988,7 +1050,6 @@ class GraphVisualizer:
                     var x = e.clientX - rect.left + 16;
                     var y = e.clientY - rect.top + 16;
 
-                    // Prevent tooltip from overflowing canvas boundaries
                     if (x + 340 > rect.width) {{
                         x = e.clientX - rect.left - 350;
                     }}
@@ -1001,7 +1062,6 @@ class GraphVisualizer:
                 }}
             }});
 
-            // Once network stabilises, gently slow down physics
             network.once("stabilizationIterationsDone", function() {{
                 network.setOptions({{
                     physics: {{

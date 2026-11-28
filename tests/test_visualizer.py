@@ -21,9 +21,12 @@ def test_visualizer_single_file_impact():
     assert 'id="network-canvas"' in html_out
     assert 'id="custom-tooltip"' in html_out
 
-    # 2. Node styling: Ground Zero (Red), Depth 1 (Orange)
-    assert "#ef4444" in html_out  # Red Ground Zero
-    assert "#f97316" in html_out  # Orange Depth 1
+    # 2. Node styling: Ground Zero (Red), Depth 1 (Orange), clean light canvas
+    assert "#dc2626" in html_out  # Red Ground Zero
+    assert "#ea580c" in html_out  # Orange Depth 1
+    assert "#f8fafc" in html_out  # Light neutral canvas
+    assert "#0b1120" not in html_out
+    assert "radial-gradient" not in html_out
 
     # 3. Tooltips include required metadata
     assert "Cyclomatic Complexity" in html_out
@@ -53,10 +56,10 @@ def test_visualizer_changeset_impact():
     assert "order_service.py" in html_out or "OrderService" in html_out
 
     # Both changed files should be Ground Zero (Red)
-    assert "#ef4444" in html_out
+    assert "#dc2626" in html_out
 
     # Downstream dependents should be in Orange or Yellow
-    assert "#f97316" in html_out or "#eab308" in html_out
+    assert "#ea580c" in html_out or "#ca8a04" in html_out
 
 
 def test_visualizer_architecture_graph():
