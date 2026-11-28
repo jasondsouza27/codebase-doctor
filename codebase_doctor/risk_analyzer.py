@@ -395,7 +395,7 @@ class RiskAnalyzer:
 
     _WORD_BOUNDARY_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z]|\d|$)|[A-Z]?[a-z]+|\d+")
     _NON_PY_REFUND_DECL_RE = re.compile(
-        r"""(?:^|\n)[ \t]*(?:(?:export|public|private|protected|internal|static|async|virtual|override|const|let|var|def|func|fn|function)[ \t]+)*(?:[A-Za-z_][\w<>\[\], \t\*&]*[ \t]+)?([A-Za-z_]\w*)[ \t]*(?:=[ \t]*(?:async[ \t]*)?\([^)]*\)[ \t]*=>|\([^)]*\)[ \t]*(?:->[ \t]*[^{\n]+|:[ \t]*[^{\n]+)?[ \t]*(?:\{|=>))""",
+        r"""(?:^|\n)[ \t]*(?:(?:export|public|private|protected|internal|static|async|virtual|override|const|let|var|def|func|fn|function)[ \t]+)*(?:[A-Za-z_][\w<>\[\], \t\*&]*[ \t]+)?([A-Za-z_]\w*)[ \t]*(?:=[ \t]*(?:async[ \t]*)?\([^)]*\)(?:[ \t]*:[ \t]*[^\n=>]+)?[ \t]*=>|\([^)]*\)[ \t]*(?:->[ \t]*[^{\n]+|:[ \t]*[^{\n]+)?[ \t]*(?:\{|=>))""",
         re.IGNORECASE,
     )
 
@@ -423,8 +423,19 @@ class RiskAnalyzer:
         """Extracts a function body bounded by matching braces or a single-line arrow expression."""
         header = content[decl_start:match_end]
         open_brace_offset = header.rfind("{")
+        brace_idx: Optional[int] = None
         if open_brace_offset != -1:
-            idx = decl_start + open_brace_offset
+            brace_idx = decl_start + open_brace_offset
+        else:
+            pos = match_end
+            length = len(content)
+            while pos < length and content[pos].isspace():
+                pos += 1
+            if pos < length and content[pos] == "{":
+                brace_idx = pos
+
+        if brace_idx is not None:
+            idx = brace_idx
             depth = 0
             in_quote: Optional[str] = None
             escaped = False

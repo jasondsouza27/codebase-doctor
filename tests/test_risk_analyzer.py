@@ -144,3 +144,25 @@ function refundUnchecked(amount) {
     refund_boundary = [r for r in refund_risks if "refund" in r.title.lower()]
     assert len(refund_boundary) == 1
     assert refund_boundary[0].affected_symbol == "refundUnchecked"
+
+
+def test_risk_analyzer_multiline_braced_arrow_refund_functions():
+    analyzer = RiskAnalyzer()
+
+    ts_arrow_refunds = '''
+export const refundOrderChecked = async (amount: number, cap: number): Promise<number> => {
+    if (amount <= cap) {
+        return amount;
+    }
+    throw new Error("Exceeds cap");
+};
+
+export const refundOrderUnchecked = async (amount) => {
+    const payload = { amount };
+    return dispatchTransfer(payload);
+};
+'''
+    risks = analyzer.analyze_file("refund_arrows.ts", ts_arrow_refunds)
+    refund_boundary = [r for r in risks if "refund" in r.title.lower()]
+    assert len(refund_boundary) == 1
+    assert refund_boundary[0].affected_symbol == "refundOrderUnchecked"
