@@ -1,14 +1,14 @@
 """
 Code Knowledge Graph Interactive Visualizer
-Generates interactive force-directed graphs using vis-network embedded in Streamlit.
+Generates interactive force-directed and hierarchical graphs using vis-network embedded in Streamlit.
 Visual node styling:
-- Ground Zero (Modified file/symbol) in Crimson (#dc2626)
-- Direct dependents (Depth 1) in Amber/Orange (#ea580c)
-- Transitive dependents (Depth 2+) in Gold (#ca8a04)
-- Surrounding components in Slate (#64748b)
+- Dark obsidian slate canvas (#0e1117) aligned with Streamlit dark UI
+- Impact tiers: Ground Zero (#dc2626), Direct Depth 1 (#ea580c), Transitive Depth 2+ (#ca8a04), Context (#64748b)
+- Architecture nodes: Modules (pill cards), Classes/Structs (diamonds), Functions/Methods (dots) grouped by language
 
-Interactive features: physics layout, drag/pan/zoom, O(1) search filter, physics toggle,
-and tooltips with symbol names, language, lines, cyclomatic complexity, and risk flags.
+Interactive features: Flex toolbar + legend framing (no canvas overlap), edge labels shown on demand/focus,
+click-to-isolate 1-hop neighborhood, Force/Tree layout toggle, Modules-Only filter, O(1) search lookup,
+auto-fit stabilization, and rich tooltips.
 """
 
 import html
@@ -17,54 +17,100 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 from codebase_doctor.graph import CodeGraph
-from codebase_doctor.models import ChangesetImpactReport, ImpactReport
+from codebase_doctor.models import ChangesetImpactReport, ImpactReport, SymbolType
 from codebase_doctor.repo_manager import RepoManager
 
 
 class GraphVisualizer:
-    """Renders interactive force-directed graph HTML for Codebase Doctor."""
+    """Renders interactive force-directed and hierarchical graph HTML for Codebase Doctor."""
 
+    CANVAS_BG = "#0e1117"
+    SURFACE_BG = "#161b22"
+    BORDER_COLOR = "#262f3f"
+    TEXT_PRIMARY = "#e6edf3"
+    TEXT_MUTED = "#8b949e"
+
+    # Impact tier palettes (high contrast on #0e1117 while preserving #dc2626/#ea580c/#ca8a04/#64748b tokens)
     COLOR_GROUND_ZERO = {
-        "background": "#dc2626",
-        "border": "#991b1b",
-        "highlight": {"background": "#ef4444", "border": "#991b1b"},
-        "hover": {"background": "#ef4444", "border": "#991b1b"},
+        "background": "#991b1b",
+        "border": "#dc2626",
+        "highlight": {"background": "#dc2626", "border": "#fca5a5"},
+        "hover": {"background": "#dc2626", "border": "#fca5a5"},
+    }
+    COLOR_GROUND_ZERO_BOX = {
+        "background": "#2d1215",
+        "border": "#dc2626",
+        "highlight": {"background": "#451a1f", "border": "#fca5a5"},
+        "hover": {"background": "#451a1f", "border": "#fca5a5"},
     }
     COLOR_DEPTH_1 = {
-        "background": "#ea580c",
-        "border": "#9a3412",
-        "highlight": {"background": "#f97316", "border": "#9a3412"},
-        "hover": {"background": "#f97316", "border": "#9a3412"},
+        "background": "#9a3412",
+        "border": "#ea580c",
+        "highlight": {"background": "#ea580c", "border": "#fdba74"},
+        "hover": {"background": "#ea580c", "border": "#fdba74"},
+    }
+    COLOR_DEPTH_1_BOX = {
+        "background": "#2d1a0d",
+        "border": "#ea580c",
+        "highlight": {"background": "#432410", "border": "#fdba74"},
+        "hover": {"background": "#432410", "border": "#fdba74"},
     }
     COLOR_DEPTH_2_PLUS = {
-        "background": "#ca8a04",
-        "border": "#854d0e",
-        "highlight": {"background": "#eab308", "border": "#854d0e"},
-        "hover": {"background": "#eab308", "border": "#854d0e"},
+        "background": "#713f12",
+        "border": "#ca8a04",
+        "highlight": {"background": "#ca8a04", "border": "#fde047"},
+        "hover": {"background": "#ca8a04", "border": "#fde047"},
     }
     COLOR_SURROUNDING = {
-        "background": "#64748b",
-        "border": "#475569",
-        "highlight": {"background": "#94a3b8", "border": "#334155"},
-        "hover": {"background": "#94a3b8", "border": "#334155"},
+        "background": "#1e293b",
+        "border": "#64748b",
+        "highlight": {"background": "#334155", "border": "#94a3b8"},
+        "hover": {"background": "#334155", "border": "#94a3b8"},
     }
 
-    # Language color palette for global architecture view
+    # Language accent + tinted core colors for architecture view
     LANGUAGE_COLORS = {
-        "python": "#2563eb",
-        "c": "#be185d",
-        "cpp": "#dc2626",
-        "c++": "#dc2626",
-        "arduino": "#059669",
-        "arduino/c++": "#059669",
-        "javascript": "#d97706",
-        "typescript": "#4f46e5",
+        "python": "#3b82f6",
+        "c": "#f43f5e",
+        "cpp": "#f43f5e",
+        "c++": "#f43f5e",
+        "c/c++ header": "#f43f5e",
+        "arduino": "#10b981",
+        "arduino/c++": "#10b981",
+        "javascript": "#f59e0b",
+        "typescript": "#818cf8",
         "java": "#ea580c",
-        "go": "#0891b2",
-        "rust": "#b91c1c",
-        "sql": "#7c3aed",
-        "shell": "#4d7c0f",
+        "go": "#06b6d4",
+        "rust": "#fb923c",
+        "sql": "#c084fc",
+        "shell": "#84cc16",
         "config": "#64748b",
+    }
+
+    _LANGUAGE_CORE_COLORS = {
+        "python": "#172554",
+        "c": "#4c0519",
+        "cpp": "#4c0519",
+        "c++": "#4c0519",
+        "c/c++ header": "#4c0519",
+        "arduino": "#064e3b",
+        "arduino/c++": "#064e3b",
+        "javascript": "#422006",
+        "typescript": "#1e1b4b",
+        "java": "#431407",
+        "go": "#083344",
+        "rust": "#431407",
+        "sql": "#3b0764",
+        "shell": "#1a2e05",
+        "config": "#1e293b",
+    }
+
+    _CLASS_SYMBOL_TYPES = {
+        SymbolType.CLASS,
+        SymbolType.STRUCT,
+        SymbolType.INTERFACE,
+        SymbolType.SCHEMA,
+        SymbolType.ENUM,
     }
 
     @classmethod
@@ -80,42 +126,42 @@ class GraphVisualizer:
         file_path: str = "",
         symbol_type: str = "Component",
     ) -> str:
-        """Constructs clean HTML content for node hover tooltips."""
+        """Constructs crisp dark-slate HTML content for node hover tooltips."""
         if risk_flags:
             risk_items = "".join(
-                f"<li style='color:#b91c1c; margin-bottom:2px;'>{html.escape(r)}</li>"
+                f"<li style='color:#fca5a5; margin-bottom:2px;'>{html.escape(r)}</li>"
                 for r in risk_flags[:4]
             )
             if len(risk_flags) > 4:
-                risk_items += f"<li style='color:#64748b;'>+{len(risk_flags) - 4} more</li>"
+                risk_items += f"<li style='color:#8b949e;'>+{len(risk_flags) - 4} more</li>"
             risks_html = f"<ul style='margin:4px 0 0 16px; padding:0;'>{risk_items}</ul>"
         else:
-            risks_html = "<span style='color:#15803d;'>Clean (0 risk flags)</span>"
+            risks_html = "<span style='color:#34d399;'>Clean (0 risk flags)</span>"
 
-        comp_color = "#b91c1c" if complexity >= 10 else ("#b45309" if complexity >= 5 else "#15803d")
+        comp_color = "#f87171" if complexity >= 10 else ("#fbbf24" if complexity >= 5 else "#34d399")
         file_row = (
-            f'<div style="margin-bottom: 3px;"><span style="color: #475569; font-weight: 600;">File:</span> '
-            f'<code style="background:#f1f5f9; padding:1px 4px; border-radius:3px;">{html.escape(file_path)}</code></div>'
+            f'<div style="margin-bottom: 3px;"><span style="color: #8b949e; font-weight: 600;">File:</span> '
+            f'<code style="background:#0e1117; color:#cbd5e1; border:1px solid #262f3f; padding:1px 5px; border-radius:4px;">{html.escape(file_path)}</code></div>'
             if file_path
             else ""
         )
 
         return f"""
-<div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; font-size: 12px; line-height: 1.5; color: #0f172a;">
-    <div style="font-size: 13px; font-weight: 700; color: #0f172a; border-bottom: 1px solid #e2e8f0; padding-bottom: 4px; margin-bottom: 6px;">
+<div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; font-size: 12px; line-height: 1.5; color: #e6edf3;">
+    <div style="font-size: 13px; font-weight: 600; color: #f8fafc; border-bottom: 1px solid #262f3f; padding-bottom: 5px; margin-bottom: 6px;">
         {html.escape(name)}
     </div>
-    <div style="margin-bottom: 3px;">
-        <span style="color: #475569; font-weight: 600;">Status:</span>
-        <span style="color: {role_color}; font-weight: 600; background: #f1f5f9; padding: 1px 6px; border-radius: 4px;">{html.escape(role)}</span>
+    <div style="margin-bottom: 4px;">
+        <span style="color: #8b949e; font-weight: 600;">Role:</span>
+        <span style="color: {role_color}; font-weight: 600; background: #0e1117; border: 1px solid #262f3f; padding: 1px 6px; border-radius: 4px;">{html.escape(role)}</span>
     </div>
-    <div style="margin-bottom: 3px;"><span style="color: #475569; font-weight: 600;">Type:</span> {html.escape(symbol_type)}</div>
+    <div style="margin-bottom: 3px;"><span style="color: #8b949e; font-weight: 600;">Type:</span> {html.escape(symbol_type)}</div>
     {file_row}
-    <div style="margin-bottom: 3px;"><span style="color: #475569; font-weight: 600;">Language:</span> {html.escape(language)}</div>
-    <div style="margin-bottom: 3px;"><span style="color: #475569; font-weight: 600;">Lines:</span> {html.escape(lines_str)}</div>
-    <div style="margin-bottom: 4px;"><span style="color: #475569; font-weight: 600;">Cyclomatic Complexity:</span> <b style="color: {comp_color};">{complexity}</b></div>
-    <div style="margin-top: 6px; border-top: 1px solid #e2e8f0; padding-top: 4px;">
-        <span style="color: #475569; font-weight: 600;">Risk Flags:</span>
+    <div style="margin-bottom: 3px;"><span style="color: #8b949e; font-weight: 600;">Language:</span> {html.escape(language)}</div>
+    <div style="margin-bottom: 3px;"><span style="color: #8b949e; font-weight: 600;">Lines:</span> {html.escape(lines_str)}</div>
+    <div style="margin-bottom: 4px;"><span style="color: #8b949e; font-weight: 600;">Cyclomatic Complexity:</span> <b style="color: {comp_color};">{complexity}</b></div>
+    <div style="margin-top: 6px; border-top: 1px solid #262f3f; padding-top: 5px;">
+        <span style="color: #8b949e; font-weight: 600;">Risk Flags:</span>
         {risks_html}
     </div>
 </div>
@@ -130,19 +176,24 @@ class GraphVisualizer:
         size: int,
         shape: str,
         tooltip_html: str,
-        border_width: int = 2,
+        border_width: float = 2,
         font_size: int = 11,
         font_color: Optional[str] = None,
         bold: bool = False,
         group: Optional[str] = None,
+        node_kind: str = "symbol",
     ) -> Dict[str, Any]:
         """Builds a uniform vis-network node dictionary."""
-        resolved_font_color = font_color or ("#ffffff" if shape == "box" else "#0f172a")
+        is_box = shape == "box"
+        resolved_font_color = font_color or ("#f1f5f9" if is_box else "#e6edf3")
         font_cfg: Dict[str, Any] = {
             "color": resolved_font_color,
-            "face": "ui-monospace, SFMono-Regular, Menlo, monospace",
+            "face": "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif",
             "size": font_size,
         }
+        if not is_box:
+            font_cfg["strokeWidth"] = 3
+            font_cfg["strokeColor"] = cls.CANVAS_BG
         if bold:
             font_cfg["bold"] = True
 
@@ -155,7 +206,11 @@ class GraphVisualizer:
             "font": font_cfg,
             "borderWidth": border_width,
             "tooltipHtml": tooltip_html,
+            "nodeKind": node_kind,
         }
+        if is_box:
+            entry["shapeProperties"] = {"borderRadius": 6}
+            entry["margin"] = {"top": 6, "right": 10, "bottom": 6, "left": 10}
         if group is not None:
             entry["group"] = group
         return entry
@@ -167,32 +222,38 @@ class GraphVisualizer:
         source: str,
         target: str,
         label: str,
-        color: str = "#cbd5e1",
-        highlight_color: str = "#2563eb",
-        width: float = 1.2,
-        dashes: bool = False,
+        color: str = "rgba(148, 163, 184, 0.35)",
+        highlight_color: str = "#60a5fa",
+        width: float = 1.3,
+        dashes: Union[bool, List[int]] = False,
         font_size: int = 9,
+        arrow_scale: float = 0.6,
+        edge_kind: str = "call",
     ) -> Dict[str, Any]:
-        """Builds a uniform vis-network edge dictionary."""
+        """Builds a uniform vis-network edge dictionary with hidden-by-default labels to prevent overlap."""
         entry: Dict[str, Any] = {
             "id": edge_id,
             "from": source,
             "to": target,
-            "label": label,
+            "label": "",
+            "rawLabel": label,
+            "edgeKind": edge_kind,
+            "baseColor": color,
+            "baseWidth": width,
             "color": {"color": color, "highlight": highlight_color, "hover": highlight_color},
             "width": width,
-            "arrows": {"to": {"enabled": True, "scaleFactor": 0.75}},
+            "arrows": {"to": {"enabled": True, "scaleFactor": arrow_scale}},
             "font": {
-                "color": "#64748b",
+                "color": "#94a3b8",
                 "size": font_size,
-                "face": "ui-monospace, SFMono-Regular, Menlo, monospace",
-                "align": "top",
-                "strokeWidth": 2,
-                "strokeColor": "#f8fafc",
+                "face": "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif",
+                "align": "horizontal",
+                "strokeWidth": 3,
+                "strokeColor": cls.CANVAS_BG,
             },
         }
         if dashes:
-            entry["dashes"] = True
+            entry["dashes"] = dashes
         return entry
 
     @classmethod
@@ -247,7 +308,7 @@ class GraphVisualizer:
             tooltip_html = cls._build_node_tooltip(
                 name=Path(norm_tf).name,
                 role="Ground Zero (Modified File)",
-                role_color="#dc2626",
+                role_color="#f87171",
                 language=lang,
                 lines_str=lines_str,
                 complexity=max_comp,
@@ -258,15 +319,16 @@ class GraphVisualizer:
             nodes_dict[norm_tf] = cls._build_node_entry(
                 node_id=norm_tf,
                 label=Path(norm_tf).name,
-                color=cls.COLOR_GROUND_ZERO,
-                size=28,
+                color=cls.COLOR_GROUND_ZERO_BOX,
+                size=22,
                 shape="box",
                 tooltip_html=tooltip_html,
                 border_width=2,
                 font_size=12,
-                font_color="#ffffff",
+                font_color="#fecaca",
                 bold=True,
                 group="ground_zero",
+                node_kind="module",
             )
 
         if not is_changeset and target_symbols:
@@ -278,7 +340,7 @@ class GraphVisualizer:
                 tooltip_html = cls._build_node_tooltip(
                     name=primary_sym_name,
                     role="Ground Zero (Modified Symbol)",
-                    role_color="#dc2626",
+                    role_color="#f87171",
                     language=sym.language if sym else "Code",
                     lines_str=f"{sym.line_start}-{sym.line_end} ({sym.line_end - sym.line_start + 1} lines)" if sym else "-",
                     complexity=sym.complexity if sym else 1,
@@ -290,13 +352,14 @@ class GraphVisualizer:
                     node_id=primary_sym_name,
                     label=primary_sym_name,
                     color=cls.COLOR_GROUND_ZERO,
-                    size=25,
-                    shape="dot",
+                    size=18,
+                    shape="diamond" if (sym and sym.symbol_type in cls._CLASS_SYMBOL_TYPES) else "dot",
                     tooltip_html=tooltip_html,
                     border_width=2,
                     font_size=12,
                     bold=True,
                     group="ground_zero",
+                    node_kind="class" if (sym and sym.symbol_type in cls._CLASS_SYMBOL_TYPES) else "symbol",
                 )
 
         # 2. Downstream Impacted Nodes
@@ -323,10 +386,9 @@ class GraphVisualizer:
             is_depth_1 = depth == 1
             color = cls.COLOR_DEPTH_1 if is_depth_1 else cls.COLOR_DEPTH_2_PLUS
             role_label = "Direct Dependent (Depth 1)" if is_depth_1 else f"Transitive Dependent (Depth {depth})"
-            role_color = "#ea580c" if is_depth_1 else "#ca8a04"
+            role_color = "#fb923c" if is_depth_1 else "#fbbf24"
             group_name = "depth_1" if is_depth_1 else "depth_2_plus"
-            size = 22 if is_depth_1 else 18
-            badge = "1°" if is_depth_1 else f"{depth}°"
+            size = 15 if is_depth_1 else 12
 
             sym = graph.get_symbol(name)
             sym_file = comp.file_path or (sym.file_path if sym else "")
@@ -334,6 +396,7 @@ class GraphVisualizer:
             lines_str = f"{sym.line_start}-{sym.line_end} ({sym.line_end - sym.line_start + 1} lines)" if sym else "File Module"
             comp_score = sym.complexity if sym else 1
             comp_risks = risks_by_file.get(sym_file.replace("\\", "/").lower(), [])
+            is_cls = bool(sym and sym.symbol_type in cls._CLASS_SYMBOL_TYPES)
 
             tooltip_html = cls._build_node_tooltip(
                 name=name,
@@ -348,14 +411,15 @@ class GraphVisualizer:
             )
             nodes_dict[name] = cls._build_node_entry(
                 node_id=name,
-                label=f"{badge} {name}",
+                label=name,
                 color=color,
                 size=size,
-                shape="dot",
+                shape="diamond" if is_cls else "dot",
                 tooltip_html=tooltip_html,
                 border_width=2,
                 font_size=11,
                 group=group_name,
+                node_kind="class" if is_cls else "symbol",
             )
 
         for af in report.affected_files:
@@ -369,7 +433,7 @@ class GraphVisualizer:
             tooltip_html = cls._build_node_tooltip(
                 name=Path(norm_af).name,
                 role="Impacted Downstream File",
-                role_color="#ea580c",
+                role_color="#fb923c",
                 language=RepoManager.detect_language(norm_af),
                 lines_str="File Module",
                 complexity=1,
@@ -380,19 +444,20 @@ class GraphVisualizer:
             nodes_dict[norm_af] = cls._build_node_entry(
                 node_id=norm_af,
                 label=Path(norm_af).name,
-                color=cls.COLOR_DEPTH_1,
-                size=20,
+                color=cls.COLOR_DEPTH_1_BOX,
+                size=18,
                 shape="box",
                 tooltip_html=tooltip_html,
-                border_width=2,
+                border_width=1.5,
                 font_size=11,
-                font_color="#ffffff",
+                font_color="#fed7aa",
                 group="depth_1",
+                node_kind="module",
             )
 
         # 3. Surrounding Internal Components
         surrounding_count = 0
-        max_surrounding = 20
+        max_surrounding = 16
         active_node_ids = list(nodes_dict.keys())
         for nid in active_node_ids:
             if surrounding_count >= max_surrounding:
@@ -443,7 +508,7 @@ class GraphVisualizer:
                 tooltip_html = cls._build_node_tooltip(
                     name=display_name,
                     role="Surrounding Component (Context)",
-                    role_color="#475569",
+                    role_color="#94a3b8",
                     language=lang,
                     lines_str=f"{sym.line_start}-{sym.line_end}" if sym else "-",
                     complexity=sym.complexity if sym else 1,
@@ -455,13 +520,14 @@ class GraphVisualizer:
                     node_id=display_name,
                     label=display_name,
                     color=cls.COLOR_SURROUNDING,
-                    size=14,
+                    size=10,
                     shape="dot",
                     tooltip_html=tooltip_html,
-                    border_width=1,
+                    border_width=1.5,
                     font_size=10,
-                    font_color="#475569",
+                    font_color="#94a3b8",
                     group="surrounding",
+                    node_kind="symbol",
                 )
                 impacted_keys.add(display_name.lower())
                 impacted_keys.add(display_name.replace("_", "").lower())
@@ -503,14 +569,18 @@ class GraphVisualizer:
                 seen_edges.add((src, tgt))
                 edge_id += 1
                 is_active = nodes_dict[src].get("group") in active_groups and nodes_dict[tgt].get("group") in active_groups
+                rel = data.get("edge_type", "CALLS")
                 edges_list.append(
                     cls._build_edge_entry(
                         edge_id=f"e{edge_id}",
                         source=src,
                         target=tgt,
-                        label=data.get("edge_type", "CALLS"),
-                        color="#ea580c" if is_active else "#cbd5e1",
-                        width=2.2 if is_active else 1.0,
+                        label=rel,
+                        color="rgba(249, 115, 22, 0.72)" if is_active else "rgba(148, 163, 184, 0.25)",
+                        highlight_color="#fb923c" if is_active else "#60a5fa",
+                        width=2.0 if is_active else 1.1,
+                        dashes=[3, 4] if rel == "DEFINES" else False,
+                        edge_kind="defines" if rel == "DEFINES" else "call",
                     )
                 )
 
@@ -527,13 +597,41 @@ class GraphVisualizer:
                         source=src,
                         target=tgt,
                         label=data.get("relation", "IMPORTS"),
-                        color="#ea580c" if is_active else "#cbd5e1",
-                        width=2.2 if is_active else 1.0,
+                        color="rgba(249, 115, 22, 0.72)" if is_active else "rgba(148, 163, 184, 0.28)",
+                        highlight_color="#fb923c" if is_active else "#60a5fa",
+                        width=2.0 if is_active else 1.2,
+                        edge_kind="import",
                     )
                 )
 
         connected_nodes = {e["from"] for e in edges_list}.union({e["to"] for e in edges_list})
         gz_nodes = [nid for nid, d in nodes_dict.items() if d.get("group") == "ground_zero"]
+
+        # Link target file module to its Ground Zero symbol if present and unconnected
+        for gz in gz_nodes:
+            if nodes_dict[gz].get("nodeKind") != "module" and gz not in connected_nodes:
+                file_cand = next(
+                    (fn for fn in gz_nodes if nodes_dict[fn].get("nodeKind") == "module"),
+                    None,
+                )
+                if file_cand and (file_cand, gz) not in seen_edges and (gz, file_cand) not in seen_edges:
+                    seen_edges.add((file_cand, gz))
+                    edge_id += 1
+                    edges_list.append(
+                        cls._build_edge_entry(
+                            edge_id=f"e_gz_{edge_id}",
+                            source=file_cand,
+                            target=gz,
+                            label="DEFINES",
+                            color="rgba(248, 113, 113, 0.45)",
+                            highlight_color="#f87171",
+                            width=1.4,
+                            dashes=[3, 4],
+                            edge_kind="defines",
+                        )
+                    )
+                    connected_nodes.add(file_cand)
+                    connected_nodes.add(gz)
 
         for comp in report.affected_components:
             nid = comp.symbol_name if comp.symbol_name in nodes_dict else _resolve_to_node_id(comp.symbol_name)
@@ -560,9 +658,11 @@ class GraphVisualizer:
                         source=nid,
                         target=target_cand,
                         label="DEPENDS_ON",
-                        color="#ea580c",
+                        color="rgba(249, 115, 22, 0.72)",
+                        highlight_color="#fb923c",
                         width=1.8,
                         dashes=True,
+                        edge_kind="call",
                     )
                 )
                 connected_nodes.add(nid)
@@ -572,20 +672,55 @@ class GraphVisualizer:
             nodes=list(nodes_dict.values()),
             edges=edges_list,
             height=height,
-            title=title or "Interactive Blast Radius Force-Directed Graph",
-            show_legend=True,
+            title=title or "Interactive Blast Radius Graph",
+            mode="impact",
         )
+
+    _CANONICAL_LANGUAGE_NAMES = {
+        "python": "Python",
+        "javascript": "JavaScript",
+        "typescript": "TypeScript",
+        "c": "C/C++",
+        "cpp": "C/C++",
+        "c++": "C/C++",
+        "c/c++ header": "C/C++",
+        "arduino": "Arduino/C++",
+        "arduino/c++": "Arduino/C++",
+        "go": "Go",
+        "rust": "Rust",
+        "java": "Java",
+        "sql": "SQL",
+        "shell": "Shell",
+        "config": "Config",
+    }
+
+    @classmethod
+    def _canonical_language_name(cls, lang: str) -> str:
+        """Normalizes language labels so symbol and file languages deduplicate in legends."""
+        cleaned = (lang or "Unknown").strip()
+        return cls._CANONICAL_LANGUAGE_NAMES.get(cleaned.lower(), cleaned.title())
+
+    @classmethod
+    def _architecture_symbol_label(cls, s: Any) -> str:
+        """Formats a concise readable label, disambiguating class methods cleanly."""
+        if s.symbol_type == SymbolType.METHOD and "." in s.qualified_name:
+            parts = s.qualified_name.split(".")
+            if len(parts) >= 2:
+                candidate = f"{parts[-2]}.{parts[-1]}"
+                return candidate if len(candidate) <= 28 else f"{parts[-2][:12]}.{parts[-1]}"
+        return s.name
 
     @classmethod
     def generate_architecture_graph_html(
         cls,
         graph: CodeGraph,
         height: int = 650,
-        max_nodes: int = 60,
+        max_nodes: int = 40,
     ) -> str:
-        """Generates an interactive force-directed architecture graph of defined internal symbols and modules."""
+        """Generates an interactive dark-slate architecture graph of defined internal symbols and modules."""
         nodes_dict: Dict[str, Dict[str, Any]] = {}
         edges_list: List[Dict[str, Any]] = []
+        present_languages: Dict[str, str] = {}
 
         top_symbols = graph.get_top_symbols(limit=max_nodes * 2, exclude_tests=True)
         added_symbols = 0
@@ -595,15 +730,20 @@ class GraphVisualizer:
             if s.name.startswith("__"):
                 continue
 
-            lang = s.language.lower()
-            lang_color = cls.LANGUAGE_COLORS.get(lang, "#2563eb")
-            node_size = int(max(14, min(34, 12 + pr_score * 300)))
+            lang_disp = cls._canonical_language_name(s.language)
+            lang_key = s.language.lower()
+            accent = cls.LANGUAGE_COLORS.get(lang_key, "#3b82f6")
+            core = cls._LANGUAGE_CORE_COLORS.get(lang_key, "#1e293b")
+            present_languages.setdefault(lang_disp, accent)
+
+            is_cls = s.symbol_type in cls._CLASS_SYMBOL_TYPES
+            node_size = int(max(11, min(22, 11 + pr_score * 260))) + (3 if is_cls else 0)
 
             tooltip_html = cls._build_node_tooltip(
-                name=s.name,
+                name=s.qualified_name,
                 role=f"Core Component (PageRank: {pr_score:.4f})",
-                role_color=lang_color,
-                language=s.language,
+                role_color=accent,
+                language=lang_disp,
                 lines_str=f"{s.line_start}-{s.line_end} ({s.line_end - s.line_start + 1} lines)",
                 complexity=s.complexity,
                 risk_flags=[],
@@ -612,17 +752,19 @@ class GraphVisualizer:
             )
             nodes_dict[s.qualified_name] = cls._build_node_entry(
                 node_id=s.qualified_name,
-                label=s.name,
+                label=cls._architecture_symbol_label(s),
                 color={
-                    "background": lang_color,
-                    "border": "#334155",
-                    "highlight": {"background": "#1d4ed8", "border": "#0f172a"},
+                    "background": core,
+                    "border": accent,
+                    "highlight": {"background": accent, "border": "#f8fafc"},
+                    "hover": {"background": core, "border": "#f8fafc"},
                 },
                 size=node_size,
-                shape="dot",
+                shape="diamond" if is_cls else "dot",
                 tooltip_html=tooltip_html,
                 border_width=2,
-                font_size=11,
+                font_size=12,
+                node_kind="class" if is_cls else "symbol",
             )
             added_symbols += 1
 
@@ -634,13 +776,17 @@ class GraphVisualizer:
                 or RepoManager.is_test_file(clean_f)
             ):
                 continue
-            lang = RepoManager.detect_language(clean_f).lower()
-            lang_color = cls.LANGUAGE_COLORS.get(lang, "#64748b")
+            raw_lang = RepoManager.detect_language(clean_f)
+            lang_disp = cls._canonical_language_name(raw_lang)
+            lang_key = raw_lang.lower()
+            accent = cls.LANGUAGE_COLORS.get(lang_key, "#64748b")
+            present_languages.setdefault(lang_disp, accent)
+
             tooltip_html = cls._build_node_tooltip(
                 name=Path(clean_f).name,
                 role="File Module",
-                role_color=lang_color,
-                language=RepoManager.detect_language(clean_f),
+                role_color=accent,
+                language=lang_disp,
                 lines_str="File Module",
                 complexity=1,
                 risk_flags=[],
@@ -650,13 +796,20 @@ class GraphVisualizer:
             nodes_dict[clean_f] = cls._build_node_entry(
                 node_id=clean_f,
                 label=Path(clean_f).name,
-                color={"background": lang_color, "border": "#334155"},
-                size=17,
+                color={
+                    "background": "#161f2e",
+                    "border": accent,
+                    "highlight": {"background": "#1e293b", "border": "#f8fafc"},
+                    "hover": {"background": "#1e293b", "border": "#f8fafc"},
+                },
+                size=16,
                 shape="box",
                 tooltip_html=tooltip_html,
-                border_width=1,
-                font_size=10,
-                font_color="#ffffff",
+                border_width=1.8,
+                font_size=12,
+                font_color="#f1f5f9",
+                bold=True,
+                node_kind="module",
             )
 
         edge_id = 0
@@ -667,15 +820,20 @@ class GraphVisualizer:
             if u in node_keys and v in node_keys and u != v and (u, v) not in seen_edges:
                 seen_edges.add((u, v))
                 edge_id += 1
+                rel = data.get("edge_type", "CALLS")
+                is_defines = rel == "DEFINES"
                 edges_list.append(
                     cls._build_edge_entry(
                         edge_id=f"e{edge_id}",
                         source=u,
                         target=v,
-                        label=data.get("edge_type", "CALLS"),
-                        color="#94a3b8",
-                        width=1.2,
-                        font_size=8,
+                        label=rel,
+                        color="rgba(100, 116, 139, 0.16)" if is_defines else "rgba(148, 163, 184, 0.42)",
+                        highlight_color="#60a5fa",
+                        width=0.8 if is_defines else 1.4,
+                        dashes=[3, 4] if is_defines else False,
+                        arrow_scale=0.45 if is_defines else 0.6,
+                        edge_kind="defines" if is_defines else "call",
                     )
                 )
 
@@ -691,9 +849,11 @@ class GraphVisualizer:
                         source=u_c,
                         target=v_c,
                         label=data.get("relation", "IMPORTS"),
-                        color="#64748b",
-                        width=1.5,
-                        font_size=8,
+                        color="rgba(96, 165, 250, 0.48)",
+                        highlight_color="#93c5fd",
+                        width=1.6,
+                        arrow_scale=0.65,
+                        edge_kind="import",
                     )
                 )
 
@@ -702,7 +862,8 @@ class GraphVisualizer:
             edges=edges_list,
             height=height,
             title="Architecture Knowledge Graph (PageRank Weighted)",
-            show_legend=False,
+            mode="architecture",
+            language_legend=list(present_languages.items()),
         )
 
     @staticmethod
@@ -715,6 +876,43 @@ class GraphVisualizer:
             .replace("&", "\\u0026")
         )
 
+    @staticmethod
+    def _build_legend_html(mode: str, language_legend: Optional[List[Tuple[str, str]]] = None) -> str:
+        """Builds a compact bottom footer legend tailored to impact or architecture graphs."""
+        if mode == "architecture":
+            items = []
+            for lang_name, color_hex in (language_legend or [])[:6]:
+                items.append(
+                    f'<span class="legend-item">'
+                    f'<span class="dot" style="background:{html.escape(color_hex)};"></span>'
+                    f'{html.escape(lang_name)}</span>'
+                )
+            lang_html = "".join(items)
+            return f"""
+            <div class="legend-bar">
+                <div class="legend-left">
+                    <span class="legend-title">Architecture:</span>
+                    {lang_html}
+                    <span class="legend-sep">|</span>
+                    <span class="legend-muted">Box = Module · Diamond = Class · Dot = Function</span>
+                </div>
+                <div class="legend-hint">Click node to isolate · Hover for details</div>
+            </div>
+            """.strip()
+
+        return """
+        <div class="legend-bar">
+            <div class="legend-left">
+                <span class="legend-title">Impact Tiers:</span>
+                <span class="legend-item"><span class="dot red"></span> Ground Zero (Modified)</span>
+                <span class="legend-item"><span class="dot orange"></span> Depth 1 (Direct)</span>
+                <span class="legend-item"><span class="dot yellow"></span> Depth 2+ (Transitive)</span>
+                <span class="legend-item"><span class="dot gray"></span> Context</span>
+            </div>
+            <div class="legend-hint">Click node to isolate · Hover for details</div>
+        </div>
+        """.strip()
+
     @classmethod
     def _render_vis_canvas(
         cls,
@@ -722,23 +920,19 @@ class GraphVisualizer:
         edges: List[Dict[str, Any]],
         height: int,
         title: str,
-        show_legend: bool = True,
+        mode: str = "impact",
+        language_legend: Optional[List[Tuple[str, str]]] = None,
     ) -> str:
-        """Assembles standalone light-neutral HTML document with vis-network canvas and O(1) lookup controls."""
+        """Assembles standalone dark-slate HTML document with flex chrome, O(1) lookup, and neighborhood isolation."""
         nodes_json = cls._safe_script_json(nodes)
         edges_json = cls._safe_script_json(edges)
+        legend_html = cls._build_legend_html(mode, language_legend)
 
-        legend_html = ""
-        if show_legend:
-            legend_html = """
-            <div class="legend-bar">
-                <span class="legend-title">Impact Tiers:</span>
-                <span class="legend-item"><span class="dot red"></span> Ground Zero (Modified)</span>
-                <span class="legend-item"><span class="dot orange"></span> Depth 1 (Direct)</span>
-                <span class="legend-item"><span class="dot yellow"></span> Depth 2+ (Transitive)</span>
-                <span class="legend-item"><span class="dot gray"></span> Surrounding</span>
-            </div>
-            """
+        modules_btn_html = (
+            '<button id="btn-modules" class="btn" title="Toggle between file modules only and full symbol graph">Modules</button>'
+            if mode == "architecture"
+            else ""
+        )
 
         html_template = f"""<!DOCTYPE html>
 <html>
@@ -754,95 +948,149 @@ class GraphVisualizer:
     <style>
         * {{ box-sizing: border-box; margin: 0; padding: 0; }}
         body {{
-            background: #f8fafc;
-            color: #0f172a;
+            background: {cls.CANVAS_BG};
+            color: {cls.TEXT_PRIMARY};
             font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
             overflow: hidden;
             width: 100%;
             height: {height}px;
-            position: relative;
         }}
         #container {{
             width: 100%;
             height: 100%;
-            position: relative;
-            background: #f8fafc;
-            border: 1px solid #e2e8f0;
+            display: flex;
+            flex-direction: column;
+            background: {cls.CANVAS_BG};
+            border: 1px solid {cls.BORDER_COLOR};
             border-radius: 8px;
             overflow: hidden;
+        }}
+        .controls-bar {{
+            flex: 0 0 auto;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 6px;
+            padding: 7px 10px;
+            background: {cls.SURFACE_BG};
+            border-bottom: 1px solid {cls.BORDER_COLOR};
+        }}
+        .controls-left, .controls-right {{
+            display: flex;
+            align-items: center;
+            gap: 5px;
+        }}
+        .search-input {{
+            background: {cls.CANVAS_BG};
+            border: 1px solid {cls.BORDER_COLOR};
+            color: {cls.TEXT_PRIMARY};
+            font-size: 12px;
+            padding: 4px 9px;
+            border-radius: 6px;
+            outline: none;
+            width: 150px;
+            transition: border-color 0.15s, width 0.15s;
+        }}
+        .search-input::placeholder {{ color: {cls.TEXT_MUTED}; }}
+        .search-input:focus {{
+            border-color: #3b82f6;
+            box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.2);
+            width: 185px;
+        }}
+        .count-pill {{
+            font-size: 11px;
+            color: {cls.TEXT_MUTED};
+            background: {cls.CANVAS_BG};
+            border: 1px solid {cls.BORDER_COLOR};
+            padding: 4px 7px;
+            border-radius: 6px;
+            white-space: nowrap;
+        }}
+        .btn {{
+            background: {cls.CANVAS_BG};
+            border: 1px solid {cls.BORDER_COLOR};
+            color: {cls.TEXT_PRIMARY};
+            font-size: 11px;
+            font-weight: 500;
+            padding: 4px 8px;
+            border-radius: 6px;
+            cursor: pointer;
+            transition: background 0.15s, border-color 0.15s, color 0.15s;
+            user-select: none;
+            white-space: nowrap;
+        }}
+        .btn:hover {{
+            background: #1f2937;
+            border-color: #3b4963;
+        }}
+        .btn.active {{
+            background: #1d4ed8;
+            border-color: #3b82f6;
+            color: #ffffff;
+        }}
+        .canvas-wrap {{
+            flex: 1 1 auto;
+            min-height: 0;
+            position: relative;
+            background-color: {cls.CANVAS_BG};
+            background-image:
+                linear-gradient(rgba(148, 163, 184, 0.04) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(148, 163, 184, 0.04) 1px, transparent 1px);
+            background-size: 28px 28px;
         }}
         #network-canvas {{
             width: 100%;
             height: 100%;
         }}
-        .controls-bar {{
+        #focus-pill {{
             position: absolute;
             top: 10px;
-            left: 12px;
             right: 12px;
+            display: none;
+            align-items: center;
+            gap: 8px;
+            background: rgba(22, 27, 34, 0.94);
+            border: 1px solid #3b82f6;
+            color: {cls.TEXT_PRIMARY};
+            font-size: 11px;
+            padding: 5px 10px;
+            border-radius: 6px;
+            z-index: 20;
+        }}
+        #focus-clear {{
+            background: none;
+            border: none;
+            color: #93c5fd;
+            cursor: pointer;
+            font-weight: 600;
+            font-size: 11px;
+            padding: 0 2px;
+        }}
+        .legend-bar {{
+            flex: 0 0 auto;
             display: flex;
             justify-content: space-between;
             align-items: center;
-            z-index: 10;
-            pointer-events: none;
+            flex-wrap: wrap;
             gap: 10px;
-        }}
-        .controls-left, .controls-right {{
-            display: flex;
-            align-items: center;
-            gap: 8px;
-            pointer-events: auto;
-        }}
-        .search-input {{
-            background: #ffffff;
-            border: 1px solid #cbd5e1;
-            color: #0f172a;
-            font-size: 12px;
+            background: {cls.SURFACE_BG};
             padding: 6px 12px;
-            border-radius: 6px;
-            outline: none;
-            width: 190px;
-            transition: border-color 0.15s, width 0.15s;
+            border-top: 1px solid {cls.BORDER_COLOR};
+            color: #cbd5e1;
+            font-size: 11px;
         }}
-        .search-input:focus {{
-            border-color: #2563eb;
-            box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.15);
-            width: 230px;
-        }}
-        .btn {{
-            background: #ffffff;
-            border: 1px solid #cbd5e1;
-            color: #0f172a;
-            font-size: 12px;
-            padding: 6px 10px;
-            border-radius: 6px;
-            cursor: pointer;
-            transition: background 0.15s, border-color 0.15s;
-            user-select: none;
-        }}
-        .btn:hover {{
-            background: #f1f5f9;
-            border-color: #94a3b8;
-        }}
-        .legend-bar {{
-            position: absolute;
-            bottom: 10px;
-            left: 12px;
+        .legend-left {{
             display: flex;
             align-items: center;
-            gap: 14px;
-            background: rgba(255, 255, 255, 0.94);
-            padding: 6px 14px;
-            border-radius: 6px;
-            border: 1px solid #e2e8f0;
-            color: #334155;
-            font-size: 11px;
-            z-index: 10;
-            pointer-events: auto;
+            flex-wrap: wrap;
+            gap: 12px;
         }}
-        .legend-title {{ font-weight: 600; color: #0f172a; }}
+        .legend-title {{ font-weight: 600; color: {cls.TEXT_PRIMARY}; }}
         .legend-item {{ display: flex; align-items: center; gap: 5px; }}
-        .dot {{ width: 10px; height: 10px; border-radius: 50%; display: inline-block; }}
+        .legend-sep {{ color: {cls.BORDER_COLOR}; }}
+        .legend-muted, .legend-hint {{ color: {cls.TEXT_MUTED}; font-size: 11px; }}
+        .dot {{ width: 9px; height: 9px; border-radius: 50%; display: inline-block; }}
         .dot.red {{ background: #dc2626; }}
         .dot.orange {{ background: #ea580c; }}
         .dot.yellow {{ background: #ca8a04; }}
@@ -851,11 +1099,11 @@ class GraphVisualizer:
         #custom-tooltip {{
             position: absolute;
             display: none;
-            background: #ffffff;
-            border: 1px solid #cbd5e1;
+            background: {cls.SURFACE_BG};
+            border: 1px solid #334155;
             border-radius: 8px;
             padding: 10px 14px;
-            box-shadow: 0 8px 20px rgba(15, 23, 42, 0.12);
+            box-shadow: 0 12px 28px rgba(0, 0, 0, 0.55);
             pointer-events: none;
             z-index: 100;
             max-width: 340px;
@@ -866,20 +1114,30 @@ class GraphVisualizer:
     <div id="container">
         <div class="controls-bar">
             <div class="controls-left">
-                <input id="node-search" class="search-input" type="text" placeholder="Search component..." />
+                <input id="node-search" class="search-input" type="text" placeholder="Search nodes..." />
+                <span id="graph-counts" class="count-pill"></span>
             </div>
             <div class="controls-right">
-                <button id="btn-physics" class="btn" title="Toggle physics simulation">Pause Physics</button>
+                {modules_btn_html}
+                <button id="btn-layout" class="btn" title="Switch between Force and Hierarchical Tree layout">Tree</button>
+                <button id="btn-labels" class="btn" title="Toggle relationship labels on edges">Labels</button>
+                <button id="btn-physics" class="btn" title="Toggle physics simulation">Pause</button>
                 <button id="btn-zoom-in" class="btn" title="Zoom In">+</button>
                 <button id="btn-zoom-out" class="btn" title="Zoom Out">-</button>
-                <button id="btn-fit" class="btn" title="Fit to Screen">Fit View</button>
+                <button id="btn-fit" class="btn" title="Fit Graph to Screen">Fit</button>
             </div>
         </div>
 
-        {legend_html}
+        <div class="canvas-wrap">
+            <div id="network-canvas"></div>
+            <div id="focus-pill">
+                <span id="focus-label"></span>
+                <button id="focus-clear" title="Show all nodes">Reset</button>
+            </div>
+            <div id="custom-tooltip"></div>
+        </div>
 
-        <div id="network-canvas"></div>
-        <div id="custom-tooltip"></div>
+        {legend_html}
     </div>
 
     <script type="text/javascript">
@@ -891,26 +1149,39 @@ class GraphVisualizer:
             for (var i = 0; i < rawNodes.length; i++) {{
                 nodeById[rawNodes[i].id] = rawNodes[i];
             }}
+            var edgeById = {{}};
+            for (var j = 0; j < rawEdges.length; j++) {{
+                edgeById[rawEdges[j].id] = rawEdges[j];
+            }}
 
             var container = document.getElementById("network-canvas");
+            var countsEl = document.getElementById("graph-counts");
             var tooltipEl = document.getElementById("custom-tooltip");
+            var focusPill = document.getElementById("focus-pill");
+            var focusLabel = document.getElementById("focus-label");
+            var focusClearBtn = document.getElementById("focus-clear");
             var searchInput = document.getElementById("node-search");
+            var modulesBtn = document.getElementById("btn-modules");
+            var layoutBtn = document.getElementById("btn-layout");
+            var labelsBtn = document.getElementById("btn-labels");
             var physicsBtn = document.getElementById("btn-physics");
             var zoomInBtn = document.getElementById("btn-zoom-in");
             var zoomOutBtn = document.getElementById("btn-zoom-out");
             var fitBtn = document.getElementById("btn-fit");
 
+            countsEl.textContent = rawNodes.length + " nodes · " + rawEdges.length + " edges";
+
             if (!rawNodes || rawNodes.length === 0) {{
-                container.innerHTML = '<div style="display:flex;justify-content:center;align-items:center;height:100%;color:#475569;flex-direction:column;font-size:13px;padding:20px;text-align:center;">' +
-                    '<h4 style="color:#0f172a;margin-bottom:6px;">No Components in Graph</h4>' +
-                    '<p style="color:#64748b;">No modified or impacted components were detected.</p>' +
+                container.innerHTML = '<div style="display:flex;justify-content:center;align-items:center;height:100%;color:#94a3b8;flex-direction:column;font-size:13px;padding:20px;text-align:center;">' +
+                    '<h4 style="color:#e6edf3;margin-bottom:6px;">No Components in Graph</h4>' +
+                    '<p style="color:#8b949e;">No modified or impacted components were detected.</p>' +
                     '</div>';
                 return;
             }}
 
             if (typeof vis === "undefined") {{
-                container.innerHTML = '<div style="display:flex;justify-content:center;align-items:center;height:100%;color:#475569;flex-direction:column;text-align:center;padding:20px;">' +
-                    '<h3 style="color:#0f172a;margin-bottom:8px;">Knowledge Graph (' + rawNodes.length + ' nodes, ' + rawEdges.length + ' edges)</h3>' +
+                container.innerHTML = '<div style="display:flex;justify-content:center;align-items:center;height:100%;color:#94a3b8;flex-direction:column;text-align:center;padding:20px;">' +
+                    '<h3 style="color:#e6edf3;margin-bottom:8px;">Knowledge Graph (' + rawNodes.length + ' nodes, ' + rawEdges.length + ' edges)</h3>' +
                     '<p>Ground Zero: <b style="color:#dc2626;">' + rawNodes.filter(function(n){{return n.group==='ground_zero';}}).length + '</b> | ' +
                     'Depth 1: <b style="color:#ea580c;">' + rawNodes.filter(function(n){{return n.group==='depth_1';}}).length + '</b> | ' +
                     'Depth 2+: <b style="color:#ca8a04;">' + rawNodes.filter(function(n){{return n.group==='depth_2_plus';}}).length + '</b></p>' +
@@ -920,39 +1191,53 @@ class GraphVisualizer:
 
             var nodesDataSet = new vis.DataSet(rawNodes);
             var edgesDataSet = new vis.DataSet(rawEdges);
+            var data = {{ nodes: nodesDataSet, edges: edgesDataSet }};
 
-            var data = {{
-                nodes: nodesDataSet,
-                edges: edgesDataSet
+            var forcePhysicsOptions = {{
+                enabled: true,
+                solver: 'barnesHut',
+                barnesHut: {{
+                    gravitationalConstant: -2400,
+                    centralGravity: 0.45,
+                    springLength: 95,
+                    springConstant: 0.04,
+                    damping: 0.4,
+                    avoidOverlap: 0.85
+                }},
+                stabilization: {{
+                    enabled: true,
+                    iterations: 220,
+                    updateInterval: 25,
+                    fit: true
+                }}
             }};
 
             var options = {{
                 nodes: {{
                     borderWidth: 2,
-                    shadow: {{ enabled: true, color: 'rgba(15,23,42,0.08)', size: 6, x: 1, y: 2 }},
-                    font: {{ color: '#0f172a', face: 'ui-monospace, SFMono-Regular, Menlo, monospace', size: 11 }}
-                }},
-                edges: {{
-                    smooth: {{ type: 'cubicBezier', forceDirection: 'none', roundness: 0.2 }},
-                    shadow: {{ enabled: false }}
-                }},
-                physics: {{
-                    enabled: true,
-                    solver: 'forceAtlas2Based',
-                    forceAtlas2Based: {{
-                        gravitationalConstant: -40,
-                        centralGravity: 0.008,
-                        springLength: 90,
-                        springConstant: 0.08,
-                        damping: 0.45,
-                        avoidOverlap: 0.8
+                    shadow: {{ enabled: true, color: 'rgba(0,0,0,0.35)', size: 8, x: 0, y: 2 }},
+                    font: {{
+                        color: '#e6edf3',
+                        face: "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif",
+                        size: 12
                     }},
-                    stabilization: {{
-                        enabled: true,
-                        iterations: 150,
-                        updateInterval: 25
+                    scaling: {{
+                        label: {{
+                            enabled: true,
+                            min: 9,
+                            max: 14,
+                            drawThreshold: 1
+                        }}
                     }}
                 }},
+                edges: {{
+                    smooth: {{ type: 'continuous', roundness: 0.25 }},
+                    shadow: {{ enabled: false }}
+                }},
+                layout: {{
+                    hierarchical: {{ enabled: false }}
+                }},
+                physics: forcePhysicsOptions,
                 interaction: {{
                     hover: true,
                     dragNodes: true,
@@ -965,76 +1250,245 @@ class GraphVisualizer:
 
             var network = new vis.Network(container, data, options);
             var physicsRunning = true;
+            var treeMode = false;
+            var showEdgeLabels = false;
+            var modulesOnly = false;
+            var focusedNodeId = null;
+            var hoveredEdgeId = null;
+            var searchQuery = "";
+
+            function fitGraph(animate) {{
+                network.fit({{
+                    animation: animate ? {{ duration: 300, easingFunction: 'easeInOutQuad' }} : false
+                }});
+            }}
+
+            function isNodeVisible(node) {{
+                if (!modulesOnly) return true;
+                return node.nodeKind === "module";
+            }}
+
+            function applyVisualState() {{
+                var visibleIds = {{}};
+                var activeNeighbors = {{}};
+                var matchedId = null;
+                var visibleNodeCount = 0;
+                var visibleEdgeCount = 0;
+
+                rawNodes.forEach(function(n) {{
+                    if (isNodeVisible(n)) {{
+                        visibleIds[n.id] = true;
+                        visibleNodeCount++;
+                    }}
+                }});
+
+                if (focusedNodeId && !visibleIds[focusedNodeId]) {{
+                    focusedNodeId = null;
+                }}
+
+                if (focusedNodeId) {{
+                    activeNeighbors[focusedNodeId] = true;
+                    rawEdges.forEach(function(e) {{
+                        if (!visibleIds[e.from] || !visibleIds[e.to]) return;
+                        if (e.from === focusedNodeId) activeNeighbors[e.to] = true;
+                        if (e.to === focusedNodeId) activeNeighbors[e.from] = true;
+                    }});
+                    var focusedNode = nodeById[focusedNodeId];
+                    focusLabel.textContent = "Focused: " + (focusedNode ? focusedNode.label : focusedNodeId);
+                    focusPill.style.display = "flex";
+                }} else {{
+                    focusPill.style.display = "none";
+                }}
+
+                var nodeUpdates = [];
+                rawNodes.forEach(function(orig) {{
+                    var hidden = !visibleIds[orig.id];
+                    if (hidden) {{
+                        nodeUpdates.push({{ id: orig.id, hidden: true }});
+                        return;
+                    }}
+
+                    var opacity = 1.0;
+                    var color = orig.color;
+                    var borderWidth = orig.borderWidth || 2;
+
+                    if (focusedNodeId) {{
+                        if (orig.id === focusedNodeId) {{
+                            opacity = 1.0;
+                            borderWidth = 3;
+                        }} else if (activeNeighbors[orig.id]) {{
+                            opacity = 1.0;
+                        }} else {{
+                            opacity = 0.14;
+                        }}
+                    }} else if (searchQuery) {{
+                        var lbl = (orig.label || "").toLowerCase();
+                        var idStr = String(orig.id).toLowerCase();
+                        if (lbl.indexOf(searchQuery) !== -1 || idStr.indexOf(searchQuery) !== -1) {{
+                            matchedId = orig.id;
+                            color = {{ background: '#1d4ed8', border: '#60a5fa' }};
+                            opacity = 1.0;
+                        }} else {{
+                            opacity = 0.16;
+                        }}
+                    }}
+
+                    nodeUpdates.push({{
+                        id: orig.id,
+                        hidden: false,
+                        color: color,
+                        opacity: opacity,
+                        borderWidth: borderWidth
+                    }});
+                }});
+                if (nodeUpdates.length > 0) nodesDataSet.update(nodeUpdates);
+
+                var edgeUpdates = [];
+                rawEdges.forEach(function(origEdge) {{
+                    var hidden = !visibleIds[origEdge.from] || !visibleIds[origEdge.to];
+                    if (hidden) {{
+                        edgeUpdates.push({{ id: origEdge.id, hidden: true }});
+                        return;
+                    }}
+                    visibleEdgeCount++;
+
+                    var labelText = showEdgeLabels ? (origEdge.rawLabel || "") : "";
+                    var edgeColor = origEdge.baseColor || "rgba(148, 163, 184, 0.35)";
+                    var edgeWidth = origEdge.baseWidth || 1.3;
+
+                    if (focusedNodeId) {{
+                        var touchesFocus = (origEdge.from === focusedNodeId || origEdge.to === focusedNodeId);
+                        if (touchesFocus) {{
+                            labelText = origEdge.rawLabel || "";
+                            edgeColor = "#60a5fa";
+                            edgeWidth = 2.2;
+                        }} else {{
+                            labelText = "";
+                            edgeColor = "rgba(148, 163, 184, 0.06)";
+                            edgeWidth = 0.7;
+                        }}
+                    }} else if (hoveredEdgeId === origEdge.id) {{
+                        labelText = origEdge.rawLabel || "";
+                        edgeColor = "#60a5fa";
+                        edgeWidth = Math.max(2.0, edgeWidth);
+                    }}
+
+                    edgeUpdates.push({{
+                        id: origEdge.id,
+                        hidden: false,
+                        label: labelText,
+                        color: {{ color: edgeColor, highlight: "#60a5fa", hover: "#60a5fa" }},
+                        width: edgeWidth
+                    }});
+                }});
+                if (edgeUpdates.length > 0) edgesDataSet.update(edgeUpdates);
+
+                countsEl.textContent = visibleNodeCount + " nodes · " + visibleEdgeCount + " edges";
+                return matchedId;
+            }}
+
+            if (modulesBtn) {{
+                modulesBtn.addEventListener("click", function() {{
+                    modulesOnly = !modulesOnly;
+                    modulesBtn.classList.toggle("active", modulesOnly);
+                    applyVisualState();
+                    fitGraph(true);
+                }});
+            }}
+
+            layoutBtn.addEventListener("click", function() {{
+                treeMode = !treeMode;
+                layoutBtn.classList.toggle("active", treeMode);
+                if (treeMode) {{
+                    physicsRunning = false;
+                    physicsBtn.textContent = "Physics";
+                    physicsBtn.classList.remove("active");
+                    network.setOptions({{
+                        physics: {{ enabled: false }},
+                        layout: {{
+                            hierarchical: {{
+                                enabled: true,
+                                direction: 'LR',
+                                sortMethod: 'directed',
+                                levelSeparation: 185,
+                                nodeSpacing: 110,
+                                treeSpacing: 140
+                            }}
+                        }}
+                    }});
+                }} else {{
+                    physicsRunning = true;
+                    physicsBtn.textContent = "Pause";
+                    network.setOptions({{
+                        layout: {{ hierarchical: {{ enabled: false }} }},
+                        physics: forcePhysicsOptions
+                    }});
+                    network.stabilize(160);
+                }}
+                fitGraph(true);
+            }});
+
+            labelsBtn.addEventListener("click", function() {{
+                showEdgeLabels = !showEdgeLabels;
+                labelsBtn.classList.toggle("active", showEdgeLabels);
+                applyVisualState();
+            }});
 
             physicsBtn.addEventListener("click", function() {{
                 physicsRunning = !physicsRunning;
                 network.setOptions({{ physics: {{ enabled: physicsRunning }} }});
-                physicsBtn.textContent = physicsRunning ? "Pause Physics" : "Resume Physics";
+                physicsBtn.textContent = physicsRunning ? "Pause" : "Physics";
+                physicsBtn.classList.toggle("active", physicsRunning);
             }});
 
             zoomInBtn.addEventListener("click", function() {{
-                var scale = network.getScale();
-                network.moveTo({{ scale: scale * 1.3, animation: {{ duration: 200 }} }});
+                network.moveTo({{ scale: network.getScale() * 1.25, animation: {{ duration: 180 }} }});
             }});
             zoomOutBtn.addEventListener("click", function() {{
-                var scale = network.getScale();
-                network.moveTo({{ scale: scale / 1.3, animation: {{ duration: 200 }} }});
+                network.moveTo({{ scale: network.getScale() / 1.25, animation: {{ duration: 180 }} }});
             }});
             fitBtn.addEventListener("click", function() {{
-                network.fit({{ animation: {{ duration: 400, easingFunction: 'easeInOutQuad' }} }});
+                fitGraph(true);
+            }});
+
+            focusClearBtn.addEventListener("click", function() {{
+                focusedNodeId = null;
+                applyVisualState();
             }});
 
             searchInput.addEventListener("input", function(e) {{
-                var q = e.target.value.trim().toLowerCase();
-                var updates = [];
-                if (!q) {{
-                    nodesDataSet.forEach(function(node) {{
-                        var orig = nodeById[node.id];
-                        if (orig) {{
-                            updates.push({{ id: node.id, color: orig.color, opacity: 1.0 }});
-                        }}
-                    }});
-                    if (updates.length > 0) {{
-                        nodesDataSet.update(updates);
-                    }}
-                    return;
-                }}
-
-                var matchedId = null;
-                nodesDataSet.forEach(function(node) {{
-                    var label = (node.label || "").toLowerCase();
-                    var idStr = String(node.id).toLowerCase();
-                    var orig = nodeById[node.id];
-                    if (label.indexOf(q) !== -1 || idStr.indexOf(q) !== -1) {{
-                        matchedId = node.id;
-                        updates.push({{
-                            id: node.id,
-                            color: {{ background: '#2563eb', border: '#1d4ed8' }},
-                            opacity: 1.0
-                        }});
-                    }} else {{
-                        updates.push({{
-                            id: node.id,
-                            color: orig ? orig.color : node.color,
-                            opacity: 0.25
-                        }});
-                    }}
-                }});
-                if (updates.length > 0) {{
-                    nodesDataSet.update(updates);
-                }}
-
+                searchQuery = e.target.value.trim().toLowerCase();
+                focusedNodeId = null;
+                var matchedId = applyVisualState();
                 if (matchedId) {{
                     network.focus(matchedId, {{
-                        scale: 1.2,
-                        animation: {{ duration: 300, easingFunction: 'easeInOutQuad' }}
+                        scale: 1.15,
+                        animation: {{ duration: 280, easingFunction: 'easeInOutQuad' }}
                     }});
                 }}
             }});
 
+            network.on("click", function(params) {{
+                if (params.nodes && params.nodes.length > 0) {{
+                    var clickedId = params.nodes[0];
+                    focusedNodeId = (focusedNodeId === clickedId) ? null : clickedId;
+                }} else {{
+                    focusedNodeId = null;
+                }}
+                applyVisualState();
+            }});
+
+            network.on("hoverEdge", function(params) {{
+                hoveredEdgeId = params.edge;
+                applyVisualState();
+            }});
+            network.on("blurEdge", function() {{
+                hoveredEdgeId = null;
+                applyVisualState();
+            }});
+
             network.on("hoverNode", function(params) {{
-                var nodeId = params.node;
-                var nodeData = nodesDataSet.get(nodeId);
+                var nodeData = nodesDataSet.get(params.node);
                 if (nodeData && nodeData.tooltipHtml) {{
                     tooltipEl.innerHTML = nodeData.tooltipHtml;
                     tooltipEl.style.display = "block";
@@ -1043,7 +1497,7 @@ class GraphVisualizer:
                         var x = params.pointer.DOM.x + 16;
                         var y = params.pointer.DOM.y + 16;
                         if (x + 340 > rect.width) x = params.pointer.DOM.x - 350;
-                        if (y + 200 > rect.height) y = params.pointer.DOM.y - 200;
+                        if (y + 220 > rect.height) y = params.pointer.DOM.y - 220;
                         tooltipEl.style.left = Math.max(10, x) + "px";
                         tooltipEl.style.top = Math.max(10, y) + "px";
                     }}
@@ -1059,25 +1513,23 @@ class GraphVisualizer:
                     var rect = container.getBoundingClientRect();
                     var x = e.clientX - rect.left + 16;
                     var y = e.clientY - rect.top + 16;
-
-                    if (x + 340 > rect.width) {{
-                        x = e.clientX - rect.left - 350;
-                    }}
-                    if (y + 200 > rect.height) {{
-                        y = e.clientY - rect.top - 200;
-                    }}
-
+                    if (x + 340 > rect.width) x = e.clientX - rect.left - 350;
+                    if (y + 220 > rect.height) y = e.clientY - rect.top - 220;
                     tooltipEl.style.left = Math.max(10, x) + "px";
                     tooltipEl.style.top = Math.max(10, y) + "px";
                 }}
             }});
 
-            network.once("stabilizationIterationsDone", function() {{
-                network.setOptions({{
-                    physics: {{
-                        forceAtlas2Based: {{ damping: 0.8 }}
-                    }}
-                }});
+            network.on("stabilizationIterationsDone", function() {{
+                physicsRunning = false;
+                network.setOptions({{ physics: {{ enabled: false }} }});
+                physicsBtn.textContent = "Physics";
+                physicsBtn.classList.remove("active");
+                fitGraph(false);
+            }});
+
+            window.addEventListener("resize", function() {{
+                fitGraph(false);
             }});
         }})();
     </script>

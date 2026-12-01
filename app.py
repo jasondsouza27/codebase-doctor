@@ -273,16 +273,53 @@ def _build_starter_questions(doctor: CodebaseDoctor) -> List[str]:
     return questions
 
 
-def _default_file_index(files: List[str], focus_file: Optional[str]) -> int:
-    """Returns index of focus_file in files list if present, otherwise 0."""
-    if not focus_file or not files:
+def _default_file_index(
+    files: List[str],
+    focus_file: Optional[str],
+    doctor: Optional[CodebaseDoctor] = None,
+) -> int:
+    """Returns focus_file index if set, otherwise the most central non-__init__ file."""
+    if not files:
         return 0
-    norm_focus = focus_file.replace("\\", "/").lstrip("/")
+    if focus_file:
+        norm_focus = focus_file.replace("\\", "/").lstrip("/")
+        for idx, f in enumerate(files):
+            if f.replace("\\", "/") == norm_focus:
+                return idx
+        for idx, f in enumerate(files):
+            if f.replace("\\", "/").endswith(f"/{norm_focus}"):
+                return idx
+
+    if doctor is not None and doctor.graph is not None:
+        in_degrees: Dict[str, int] = {}
+        for node in doctor.graph.file_level_graph.nodes:
+            norm_n = str(node).replace("\\", "/")
+            in_degrees[norm_n] = doctor.graph.file_level_graph.in_degree(node)
+
+        best_idx: Optional[int] = None
+        best_score = -1
+        for idx, f in enumerate(files):
+            norm_f = f.replace("\\", "/")
+            if Path(norm_f).name == "__init__.py":
+                continue
+            deg = in_degrees.get(norm_f, 0)
+            if deg > best_score:
+                best_score = deg
+                best_idx = idx
+
+        if best_idx is not None and best_score > 0:
+            return best_idx
+
+        for sym, _ in doctor.graph.get_top_symbols(limit=10, exclude_tests=True):
+            sym_f = (sym.file_path or "").replace("\\", "/")
+            if not sym_f or Path(sym_f).name == "__init__.py":
+                continue
+            for idx, f in enumerate(files):
+                if f.replace("\\", "/") == sym_f:
+                    return idx
+
     for idx, f in enumerate(files):
-        if f.replace("\\", "/") == norm_focus:
-            return idx
-    for idx, f in enumerate(files):
-        if f.replace("\\", "/").endswith(f"/{norm_focus}"):
+        if Path(f.replace("\\", "/")).name != "__init__.py":
             return idx
     return 0
 
@@ -322,7 +359,12 @@ ctrl_col1, ctrl_col2 = st.sidebar.columns(2)
 with ctrl_col1:
     load_clicked = st.button("Load Repository", key="btn_load_repo", type="primary", width="stretch")
 with ctrl_col2:
-    refresh_clicked = st.button("Refresh / Re-scan", key="btn_refresh_repo", width="stretch")
+    refresh_clicked = st.button(
+        "Refresh",
+        key="btn_refresh_repo",
+        width="stretch",
+        help="Re-fetch remote clone and force a fresh scan.",
+    )
 
 if refresh_clicked and repo_input:
     nonces = st.session_state["refresh_nonces"]
@@ -572,9 +614,12 @@ with tab_arch:
         st.dataframe(pr_rows, width="stretch", hide_index=True)
 
     st.markdown("### Interactive Architecture Graph")
-    st.caption("Internal defined symbols sized by PageRank centrality and grouped by language. Drag, pan, zoom, or search.")
-    arch_graph_html = doctor.generate_architecture_graph(height=600)
-    _render_html_iframe(arch_graph_html, height=620)
+    st.caption(
+        "Modules, classes, and core symbols weighted by PageRank centrality. "
+        "Hover for metrics, click a node to isolate its neighborhood, or switch between Force and Tree views."
+    )
+    arch_graph_html = doctor.generate_architecture_graph(height=620)
+    _render_html_iframe(arch_graph_html, height=640)
 
 
 # TAB 3: Change Impact & Tests
@@ -607,7 +652,7 @@ with tab_impact:
             st.warning(f"No source files found for language: {selected_lang}")
             selected_file = None
         else:
-            default_idx = _default_file_index(files, doctor.repo_manager.focus_file)
+            default_idx = _default_file_index(files, doctor.repo_manager.focus_file, doctor=doctor)
             selected_file = st.selectbox(
                 "Target File",
                 options=files,
@@ -651,14 +696,14 @@ with tab_impact:
 
         st.markdown("### Blast Radius Graph")
         st.caption(
-            "Crimson: Modified (Ground Zero) | Orange: Direct Dependent (Depth 1) | Gold: Transitive (Depth 2+) | Slate: Surrounding."
+            "Click a node to isolate its dependency neighborhood, hover for complexity and risks, or switch Force/Tree views."
         )
-        graph_html = doctor.generate_visual_graph(report, height=520)
-        _render_html_iframe(graph_html, height=540)
+        graph_html = doctor.generate_visual_graph(report, height=540)
+        _render_html_iframe(graph_html, height=560)
 
         c1, c2 = st.columns([1, 1])
         with c1:
-            st.markdown("### Affected Components")
+            st.markdown("### Blast Radius Tree")
             tree_text = doctor.impact_analyzer.format_tree(report)
             st.code(tree_text, language="text")
 
@@ -799,9 +844,11 @@ with tab_diff:
                         st.code(diff_text[:5000] + ("\n... (truncated)" if len(diff_text) > 5000 else ""), language="diff")
 
             st.markdown("### Changeset Blast Radius Graph")
-            st.caption("Crimson: Modified Files | Orange: Direct Dependents | Gold: Transitive Dependents | Slate: Surrounding.")
-            cs_graph_html = doctor.generate_visual_graph(cs_report, height=520)
-            _render_html_iframe(cs_graph_html, height=540)
+            st.caption(
+                "Click a node to isolate its dependency neighborhood, hover for details, or switch Force/Tree views."
+            )
+            cs_graph_html = doctor.generate_visual_graph(cs_report, height=540)
+            _render_html_iframe(cs_graph_html, height=560)
 
             col_c1, col_c2 = st.columns([1, 1])
             with col_c1:

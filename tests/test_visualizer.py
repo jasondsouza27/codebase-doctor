@@ -21,10 +21,11 @@ def test_visualizer_single_file_impact():
     assert 'id="network-canvas"' in html_out
     assert 'id="custom-tooltip"' in html_out
 
-    # 2. Node styling: Ground Zero (Red), Depth 1 (Orange), clean light canvas
+    # 2. Node styling: Ground Zero (Red), Depth 1 (Orange), clean dark obsidian canvas (no neon glow)
     assert "#dc2626" in html_out  # Red Ground Zero
     assert "#ea580c" in html_out  # Orange Depth 1
-    assert "#f8fafc" in html_out  # Light neutral canvas
+    assert "#0e1117" in html_out  # Seamless dark slate canvas
+    assert "#161b22" in html_out  # Dark chrome toolbar/legend surface
     assert "#0b1120" not in html_out
     assert "radial-gradient" not in html_out
 
@@ -34,11 +35,14 @@ def test_visualizer_single_file_impact():
     assert "Risk Flags:" in html_out
     assert "Lines:" in html_out
 
-    # 4. Interactive controls present
+    # 4. Interactive controls present (including Tree View & Edge Labels toggles)
     assert "btn-physics" in html_out
+    assert "btn-layout" in html_out
+    assert "btn-labels" in html_out
     assert "btn-zoom-in" in html_out
     assert "btn-fit" in html_out
     assert "node-search" in html_out
+    assert "Impact Tiers:" in html_out
 
 
 def test_visualizer_changeset_impact():
@@ -72,6 +76,20 @@ def test_visualizer_architecture_graph():
     assert "vis-network" in arch_html
     assert "network-canvas" in arch_html
     assert "PageRank" in arch_html
+    assert "btn-modules" in arch_html
+    assert "Architecture:" in arch_html
+    assert "Box = Module" in arch_html
+    assert arch_html.count("</span>Python</span>") == 1
+    assert arch_html.lower().count("python</span>") == 1
+
+    import json
+    import re
+    m_edges = re.search(r"var rawEdges = (\[.*?\]);", arch_html)
+    assert m_edges is not None
+    edges = json.loads(m_edges.group(1))
+    assert edges
+    # Edge labels hidden by default to avoid canvas overlap, with rawLabel preserved for hover/focus/toggle
+    assert all(e["label"] == "" and e.get("rawLabel") for e in edges)
 
 
 def test_visualizer_filters_external_stdlib_and_separates_tiers():

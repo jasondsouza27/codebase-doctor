@@ -38,9 +38,10 @@ def test_visualizer_uses_o1_lookup_and_clean_palette():
         assert ("nodeById" in html_out) or ("nodeMap" in html_out)
         assert "rawNodes.find" not in html_out
 
-        # Clean light-neutral palette, no neon dark glow or ASCII badges
-        assert "#f8fafc" in html_out
-        assert "#0f172a" in html_out
+        # Clean dark slate palette aligned with Streamlit dark UI, no neon dark glow or ASCII badges
+        assert "#0e1117" in html_out
+        assert "#161b22" in html_out
+        assert "#e6edf3" in html_out
         assert "#0b1120" not in html_out
         assert "radial-gradient" not in html_out
         assert "[● Red]" not in html_out
@@ -322,11 +323,12 @@ def test_streamlit_app_surfaces_load_errors_and_keeps_tests_ephemeral(monkeypatc
     at = AppTest.from_file(APP_PATH, default_timeout=25).run()
     assert not at.exception
 
-    # Run Change Impact & Tests diagnosis -> executes ephemeral tests without writing to demo_repo/tests/
+    # Run Change Impact & Tests diagnosis -> picks central non-__init__ file and runs ephemeral tests cleanly
     diagnose_btns = [b for b in at.button if "Diagnose Change Impact" in b.label]
     assert diagnose_btns
     diagnose_btns[0].click().run()
     assert not at.exception
+    assert at.session_state["single_impact_file"] != "__init__.py"
     assert not list((Path("demo_repo") / "tests").glob("test_generated_*.py"))
 
     # Enter invalid path -> surfaces clean error without crashing
