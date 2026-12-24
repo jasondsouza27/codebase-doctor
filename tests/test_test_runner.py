@@ -2,6 +2,7 @@
 Tests for TestRunner: outcomes, messages and durations read from pytest's JUnit report.
 """
 
+import os
 import textwrap
 
 import pytest
@@ -111,3 +112,19 @@ def test_run_that_never_starts_is_a_failure(tmp_path):
 
 def test_no_tests_collected_is_empty(run):
     assert _counts(run(test_a="x = 1\n")) == (0, 0, 0, 0)
+
+
+def test_an_edit_that_keeps_size_and_time_is_still_seen(tmp_path, monkeypatch):
+    monkeypatch.delenv("PYTHONDONTWRITEBYTECODE", raising=False)
+    # Python reuses a .pyc when the source has the same size and modification second.
+    lib = tmp_path / "lib_same_size.py"
+    test = tmp_path / "test_it.py"
+    lib.write_text("VALUE = 1\n", encoding="utf-8")
+    test.write_text("import lib_same_size\n\ndef test_value():\n    assert lib_same_size.VALUE == 1\n", encoding="utf-8")
+    stamp = lib.stat().st_mtime
+    runner = TestRunner(tmp_path)
+    assert runner.run_tests(test).passed == 1
+
+    lib.write_text("VALUE = 2\n", encoding="utf-8")
+    os.utime(lib, (stamp, stamp))
+    assert runner.run_tests(test).failed == 1

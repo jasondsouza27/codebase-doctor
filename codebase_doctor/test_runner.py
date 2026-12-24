@@ -39,6 +39,9 @@ class TestRunner:
         repo_str = str(self.repo_root.resolve())
         env["PYTHONPATH"] = f"{repo_str}{os.pathsep}{env.get('PYTHONPATH', '')}"
         env.setdefault("PYTHONIOENCODING", "utf-8")
+        # A stale .pyc would hide an edit made within the same second that keeps the file size,
+        # and __pycache__ folders don't belong in the analysed repository.
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
 
         start = time.perf_counter()
         with tempfile.TemporaryDirectory(prefix="codebase_doctor_", ignore_cleanup_errors=True) as tmp:
