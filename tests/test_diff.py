@@ -89,11 +89,6 @@ def test_changeset_blast_radius_multi_file_aggregation():
     # Suggested tests should be generated
     assert len(cs_report.suggested_tests) >= 3
 
-    # Format changeset tree
-    tree_text = doctor.impact_analyzer.format_changeset_tree(cs_report)
-    assert "Changeset" in tree_text
-    assert "payment_service" in tree_text or "order_service" in tree_text
-
 
 def test_doctor_analyze_diff_and_pr_markdown(tmp_path):
     repo_dir = tmp_path / "pr_test_repo"
@@ -137,10 +132,11 @@ class PaymentService:
 
     # PR comment generation
     pr_md = doctor.generate_pr_markdown(report, exec_res)
-    assert "# AI Codebase Doctor - PR Blast Radius Assessment" in pr_md
+    assert "# Codebase Doctor: change impact" in pr_md
     assert "payment_service.py" in pr_md
     assert "Blast Radius" in pr_md
-    assert "Reviewer Recommendations" in pr_md
+    checklist = pr_md.split("## What to check")[1].split("<details>")[0]
+    assert "- [ ] `order_service.py` (`OrderService`) calls the changed code at line" in checklist
 
 
 def test_cli_diff_command(tmp_path):
@@ -148,9 +144,7 @@ def test_cli_diff_command(tmp_path):
 
     # 1. Non-git repo
     res_non_git = runner.invoke(main, ["diff", "--repo", str(tmp_path)])
-    assert res_non_git.exit_code == 0
-    assert "Not a git repository" in res_non_git.output
-    assert "[error]" not in res_non_git.output
+    assert res_non_git.exit_code == 1 and "Not a Git repository" in res_non_git.output
 
     # 2. Git repo with modifications
     repo_dir = tmp_path / "cli_git_repo"
@@ -174,24 +168,10 @@ def test_cli_diff_command(tmp_path):
     ])
 
     assert result.exit_code == 0
-    assert "[diff]" not in result.output
-    assert "[saved]" not in result.output
     assert pr_out_path.exists()
     pr_content = pr_out_path.read_text(encoding="utf-8")
     assert "calc.py" in pr_content
     assert "Blast Radius" in pr_content
-
-    # 3. Diff supports --output-dir and --refresh cleanly without mutating repo/tests by default
-    custom_out = tmp_path / "custom_diff_tests"
-    res_tests = runner.invoke(main, [
-        "diff",
-        "--repo", str(repo_dir),
-        "--refresh",
-        "--output-dir", str(custom_out),
-    ])
-    assert res_tests.exit_code == 0
-    assert not (repo_dir / "tests").exists()
-    assert custom_out.exists() and list(custom_out.glob("test_generated_*.py"))
 
 
 def test_invalid_base_ref_handling(tmp_path):
@@ -213,12 +193,8 @@ def test_invalid_base_ref_handling(tmp_path):
     # CLI diff with invalid base prints error and exits cleanly
     runner = CliRunner()
     res = runner.invoke(main, ["diff", "--repo", str(repo_dir), "--base", "non_existent_branch_xyz"])
-    assert res.exit_code == 0
+    assert res.exit_code == 1
     assert "not found or invalid" in res.output or "non_existent_branch_xyz" in res.output
-
-    with pytest.raises(ValueError) as stats_exc:
-        mgr.get_diff_stats(base_ref="non_existent_branch_xyz")
-    assert "non_existent_branch_xyz" in str(stats_exc.value)
 
 
 def test_doctor_analyze_diff_changed_files_override():

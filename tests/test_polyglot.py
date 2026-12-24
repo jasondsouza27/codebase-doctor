@@ -1,12 +1,12 @@
 """
-Comprehensive Polyglot Integration Tests for AI Codebase Doctor.
+Integration tests across languages.
 Tests multi-language parsing, cross-language dependency graphing,
 polyglot risk auditing, impact prediction, and automated test execution.
 """
 
 from pathlib import Path
 from codebase_doctor.doctor import CodebaseDoctor
-from codebase_doctor.models import EdgeType, RiskCategory, RiskSeverity, SymbolType
+from codebase_doctor.models import EdgeType, SymbolType
 from codebase_doctor.parser import CodeParser
 from codebase_doctor.repo_manager import RepoManager
 from codebase_doctor.risk_analyzer import RiskAnalyzer
@@ -140,6 +140,30 @@ CREATE TABLE IF NOT EXISTS orders (
     assert any(e.edge_type == EdgeType.REFERENCES and e.target == "accounts" for e in edges)
 
 
+def test_polyglot_parser_java_ignores_comments_but_not_strings():
+    code = '''
+import java.util.List;
+/* class Old {
+} */
+public class Account extends Entity {
+    String url = "http://bank"; // class Fake
+    public int charge(final int amount,
+                      String note) throws IOException {
+        return amount;
+    }
+}
+'''
+    symbols, edges = CodeParser(repo_root=Path(".")).parse_file(Path("Account.java"), source_code=code)
+
+    assert [(s.name, s.symbol_type, s.line_start) for s in symbols[1:]] == [
+        ("Account", SymbolType.CLASS, 5),
+        ("charge", SymbolType.METHOD, 7),
+    ]
+    assert symbols[2].parameters == ["amount", "note"]
+    assert any(e.edge_type == EdgeType.INHERITS and e.target == "Entity" for e in edges)
+    assert any(e.edge_type == EdgeType.IMPORTS and e.target == "java.util.List" for e in edges)
+
+
 def test_polyglot_risk_analyzer_memory_and_hardware():
     analyzer = RiskAnalyzer()
 
@@ -178,9 +202,10 @@ def test_polyglot_impact_analysis_arduino():
     doctor.scan()
 
     report = doctor.analyze_change("esp32/serial_bridge.ino")
-    assert report.blast_radius_score > 0
-    assert len(report.suggested_tests) > 0
-    assert any("handshake" in t or "serial" in t or "baud" in t for t in report.suggested_tests)
+    assert report.target_file == "esp32/serial_bridge.ino"
+    assert report.detailed_risks == []  # short delay(10) and bounded Serial wait are fine
+    # Test generation is Python-only; nothing is invented for firmware.
+    assert report.suggested_tests == []
 
 
 def test_polyglot_impact_analysis_javascript():
@@ -188,8 +213,9 @@ def test_polyglot_impact_analysis_javascript():
     doctor.scan()
 
     report = doctor.analyze_change("frontend/payment_dashboard.js")
-    assert report.blast_radius_score > 0
-    assert len(report.suggested_tests) > 0
+    assert report.target_file == "frontend/payment_dashboard.js"
+    assert 0 <= report.blast_radius_score <= 100
+    assert report.suggested_tests == []
 
 
 def test_polyglot_test_generation_and_execution(tmp_path):
@@ -199,35 +225,9 @@ def test_polyglot_test_generation_and_execution(tmp_path):
     report = doctor.analyze_change("esp32/serial_bridge.ino")
     execution, test_path = doctor.generate_and_run_tests(report, output_dir=tmp_path)
 
-    assert test_path.parent == tmp_path
-    assert test_path.exists()
-    generated_src = test_path.read_text(encoding="utf-8")
-    assert "setup" in generated_src
-    assert "loop" in generated_src
-    assert "readSensor" in generated_src
-    assert execution.total > 0
-    assert execution.passed >= 1
-    assert execution.failed == 0
-    assert execution.pass_rate == 100.0
-
-
-def test_polyglot_json_syntax_validation_in_generated_tests(tmp_path):
-    """Polyglot test generator validates JSON syntax and declared keys without empty stub duplicates."""
-    repo_dir = tmp_path / "cfg_repo"
-    repo_dir.mkdir()
-    (repo_dir / "settings.json").write_text('{"service_port": 8080, "feature_flag": true}\n', encoding="utf-8")
-
-    doctor = CodebaseDoctor(repo_path=str(repo_dir))
-    doctor.scan()
-    report = doctor.analyze_change("settings.json")
-
-    execution, test_path = doctor.generate_and_run_tests(report)
-    assert not test_path.resolve().is_relative_to(repo_dir.resolve())
-    code = test_path.read_text(encoding="utf-8")
-    assert "json.loads" in code
-    assert execution.total > 0
-    assert execution.passed >= 1
-    assert execution.failed == 0
+    assert execution.total == 0
+    assert test_path is None
+    assert not list(tmp_path.iterdir())
 
 
 def test_polyglot_doctor_scan_and_graph_statistics():
@@ -373,35 +373,4 @@ def test_polyglot_graph_relative_path_resolution_and_dotdot():
     # Verify context-aware resolution does not match common short names globally
     res = graph._resolve_target("data", source="frontend/src/pages/Dashboard.tsx", edge_type=EdgeType.CALLS)
     assert res == "data"
-
-
-def test_polyglot_parsers_package_exports_and_fallback_body_slices(monkeypatch):
-    from codebase_doctor import parsers
-    import codebase_doctor.parser as legacy_parser
-
-    assert parsers.CodeParser is legacy_parser.CodeParser
-    assert parsers._TreeSitterJSVisitor is legacy_parser._TreeSitterJSVisitor
-    assert parsers._TreeSitterCppVisitor is legacy_parser._TreeSitterCppVisitor
-    assert parsers._TreeSitterGoVisitor is legacy_parser._TreeSitterGoVisitor
-    assert parsers._mask_text is legacy_parser._mask_text
-
-    go_code = """package worker
-
-func ProcessBatch(items []string) int {
-    count := 0
-    for _, item := range items {
-        if item != "" {
-            count++
-        }
-    }
-    return count
-}
-"""
-    monkeypatch.setattr(legacy_parser, "_HAS_TREE_SITTER", False)
-    parser = parsers.CodeParser(repo_root=Path("."))
-    symbols, _ = parser.parse_file(Path("pkg/worker.go"), source_code=go_code)
-    by_name = {s.name: s for s in symbols}
-    assert "return count" in by_name["ProcessBatch"].source_code
-    assert by_name["ProcessBatch"].file_path == "pkg/worker.go"
-
 

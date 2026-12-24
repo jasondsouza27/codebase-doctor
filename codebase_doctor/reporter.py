@@ -1,410 +1,249 @@
 """
-Report Generator
-Formats and exports impact and changeset audit reports across terminal, Markdown, and HTML.
+Terminal, Markdown and HTML reports for single-file and changeset impact analyses.
+
+File names, symbol names and test output come from the analysed repository, which
+may be an untrusted clone, so everything is escaped for the format it is written to.
 """
 
 import html
+import re
+import unicodedata
+from collections import Counter, defaultdict
 from pathlib import Path
-from typing import List, Optional, Tuple
+from string import Template
+from typing import Dict, List, NamedTuple, Optional, Tuple, Union
 
 from rich.console import Console
+from rich.markup import escape as rich_escape
 from rich.panel import Panel
 from rich.table import Table
-from rich.text import Text
 
-from codebase_doctor.formatting import collect_prominent_components, format_dependency_tree
 from codebase_doctor.models import ChangesetImpactReport, ImpactReport, TestSuiteExecution
 
+Report = Union[ImpactReport, ChangesetImpactReport]
+
+MAX_ROWS = 50  # per list; keeps PR comments under GitHub's 65,536 character limit
+NO_TESTS = "No tests generated (Python targets only)."
+NO_DEPENDENTS = "Nothing else in the repository depends on this."
+NO_RISKS = "No findings."
+
+
+# ---------------------------------------------------------------------- escaping
+
+def one_line(value: object) -> str:
+    """Collapses whitespace and drops control, bidi and other invisible characters."""
+    cleaned = "".join(
+        " " if unicodedata.category(c)[0] == "C" or unicodedata.category(c) in ("Zl", "Zp") else c
+        for c in str(value)
+    )
+    return " ".join(cleaned.split())
+
+
+def md_text(value: object) -> str:
+    """Escapes text so it can't create Markdown, HTML, links or table cells."""
+    text = re.sub(r"[\\`*\[\]<>&|~$#]", lambda m: f"&#{ord(m[0])};", one_line(value))
+    text = re.sub(r"(?<![^\W_])_+|_+(?![^\W_])", lambda m: "&#95;" * len(m[0]), text)
+    return text.replace("://", "&#58;//")
+
+
+def md_code(value: object) -> str:
+    """Inline code with a fence longer than any run of backticks in the text."""
+    text = one_line(value)
+    if "`" not in text:
+        return f"`{text}`" if text else "-"
+    fence = _fence(text, 1)
+    return f"{fence} {text} {fence}"
+
+
+def md_cell(value: object) -> str:
+    """Inline code for a table cell, where a pipe would end the cell even inside backticks."""
+    return f"<code>{md_text(value)}</code>" if "|" in str(value) else md_code(value)
+
+
+def _fence(text: str, shortest: int) -> str:
+    return "`" * max(shortest, 1 + max((len(run) for run in re.findall(r"`+", text)), default=0))
+
+
+def md_block(text: str) -> str:
+    """Fenced block whose fence is longer than any run of backticks inside it."""
+    fence = _fence(text, 3)
+    return f"{fence}text\n{text}\n{fence}"
+
+
+def _h(value: object) -> str:
+    return html.escape(one_line(value))
+
+
+def _r(value: object) -> str:
+    return rich_escape(one_line(value))
+
+
+# ------------------------------------------------------- facts shared by all formats
+
+class Dependent(NamedTuple):
+    name: str
+    depth: int  # 0 when unknown
+    file: str
+
+    def __str__(self) -> str:
+        where = "" if self.name == self.file else f" ({self.file})"
+        return f"{self.name}{where}" + (f", depth {self.depth}" if self.depth > 1 else "")
+
+
+def _changed_files(report: Report) -> List[str]:
+    return report.changed_files if isinstance(report, ChangesetImpactReport) else [report.target_file]
+
+
+def _title(report: Report) -> str:
+    if isinstance(report, ChangesetImpactReport):
+        return _count(len(report.changed_files), "changed file")
+    symbol = report.target_symbols[0] if report.target_symbols else ""
+    return f"{report.target_file} ({symbol})" if symbol else report.target_file
+
+
+def _count(n: int, noun: str) -> str:
+    return f"{n} {noun}" + ("" if n == 1 else "s")
+
+
+def dependents(report: Report) -> List[Dependent]:
+    """Affected components, plus affected files that no component stands for."""
+    found = [Dependent(c.symbol_name, c.depth, c.file_path) for c in report.affected_components]
+    covered = {d.file for d in found}
+    return found + [Dependent(f, 0, f) for f in report.affected_files if f not in covered]
+
+
+def dependents_tree(report: Report) -> str:
+    items = dependents(report)
+    lines = [one_line(_title(report))]
+    lines += [f" {'└──' if i == len(items) else '├──'} {one_line(d)}" for i, d in enumerate(items, 1)]
+    return "\n".join(lines) if items else f"{lines[0]}\n └── {NO_DEPENDENTS}"
+
+
+def change_scope(rep: Optional[ImpactReport]) -> str:
+    """What changed in one file of a changeset."""
+    if rep is None:
+        return "not analyzed"
+    if rep.whole_file:
+        return "whole file"
+    if not rep.changed_symbols:
+        return "comments/whitespace only"
+    names = rep.target_symbols[:4]
+    more = len(rep.changed_symbols) - len(names)
+    return ", ".join(names) + (f" (+{more} more)" if more > 0 else "")
+
+
+def findings(report: Report) -> List[Tuple[str, str, str]]:
+    """(severity, title, location) per static finding, or bare titles if there is no detail."""
+    if not report.detailed_risks:
+        return [("", title, "") for title in report.risk_areas]
+    order = ("CRITICAL", "HIGH", "MEDIUM", "LOW")
+    ranked = sorted(report.detailed_risks, key=lambda r: order.index(r.severity.value))
+    return [
+        (r.severity.value, r.title, f"{r.file_path}:{r.line_number}" if r.line_number else r.file_path)
+        for r in ranked
+    ]
+
+
+def outcome_rows(execution: TestSuiteExecution) -> List[Tuple[str, str, str]]:
+    """(status, test name, reason) per test, failures first."""
+    rows = [
+        ("PASS" if res.passed else "SKIP" if (res.error_message or "").startswith("Skipped") else "FAIL",
+         res.test_name, (res.error_message or "").removeprefix("Failed: "))
+        for res in execution.results
+    ]
+    return sorted(rows, key=lambda row: ("FAIL", "SKIP", "PASS").index(row[0]))
+
+
+def outcome_summary(execution: Optional[TestSuiteExecution]) -> str:
+    if execution is None:
+        return "not run"
+    if not execution.total:
+        return "none to run"
+    failed = f", {execution.failed} failed" if execution.failed else ""
+    skipped = f", {execution.skipped} skipped" if execution.skipped else ""
+    return f"{execution.passed} of {execution.total} passed{failed}{skipped} ({execution.duration_sec:.1f}s)"
+
+
+def _call_lines(report: Report) -> Dict[str, List[int]]:
+    """Line numbers of call sites per affected file, read from the contract test names."""
+    slugs = {f: re.sub(r"\W", "_", Path(f).stem, flags=re.A).lower() for f in report.affected_files}
+    shared = Counter(slugs.values())  # a/util.py and b/util.py can't be told apart by test name
+    lines = defaultdict(set)
+    for f, slug in slugs.items():
+        for test in report.suggested_tests if shared[slug] == 1 else ():
+            match = re.match(rf"test_{re.escape(slug)}_l(\d+)_calls_", test)
+            if match:
+                lines[f].add(int(match[1]))
+    return {f: sorted(found) for f, found in lines.items()}
+
+
+def _capped(lines: List[str]) -> List[str]:
+    hidden = len(lines) - MAX_ROWS
+    return lines[:MAX_ROWS] + ([f"- ... and {hidden} more"] if hidden > 0 else [])
+
+
+# ------------------------------------------------------------------------ reports
 
 class ReportGenerator:
-    """Formats and exports audit reports across CLI, Markdown, and HTML."""
+    """Writes impact reports to the terminal, Markdown and HTML."""
 
     def __init__(self, console: Optional[Console] = None):
         self.console = console or Console(highlight=False)
 
-    @staticmethod
-    def _single_report_components(report: ImpactReport, target_name: str) -> List[Tuple[str, int]]:
-        return collect_prominent_components(
-            affected_components=report.affected_components,
-            affected_files=report.affected_files,
-            excluded_names=[target_name],
-        )
+    # -------------------------------------------------------------------- terminal
 
-    @staticmethod
-    def _changeset_components(report: ChangesetImpactReport) -> List[Tuple[str, int]]:
-        excluded = [Path(f).stem for f in report.changed_files] + list(report.target_symbols)
-        return collect_prominent_components(
-            affected_components=report.affected_components,
-            affected_files=report.affected_files,
-            excluded_names=excluded,
-        )
+    def print_terminal_report(self, report: Report, test_execution: Optional[TestSuiteExecution] = None):
+        out = self.console.print
+        base = getattr(report, "base_ref", None)
+        out(Panel(
+            f"[bold]Target:[/] {_r(_title(report))}\n"
+            + (f"[bold]Compared with:[/] {_r(base)}\n" if base else "")
+            + f"[bold]Blast radius:[/] {report.blast_radius_score}% of other non-test files",
+            title="Codebase Doctor", title_align="left", border_style="cyan",
+        ))
 
-    def _print_test_table(self, test_execution: TestSuiteExecution) -> None:
-        self.console.print("\n[bold magenta]Automated Test Execution Results:[/bold magenta]")
-        skipped_note = f", {test_execution.skipped} Skipped" if test_execution.skipped else ""
-        table = Table(
-            title=(
-                f"Pytest Execution: {test_execution.passed}/{test_execution.total} Passed"
-                f"{skipped_note} ({test_execution.duration_sec}s)"
-            )
-        )
-        table.add_column("Test Case", style="cyan")
-        table.add_column("Status", style="bold")
-        table.add_column("Message", style="dim")
+        if isinstance(report, ChangesetImpactReport):
+            self._print_table("Changed files", ("File", "Changed"), [
+                (f, change_scope(report.per_file_reports.get(f))) for f in report.changed_files
+            ])
 
-        for res in test_execution.results:
-            if res.passed:
-                status_str = "[green]PASSED[/green]"
-            elif res.skipped:
-                status_str = "[yellow]SKIPPED[/yellow]"
-            else:
-                status_str = "[red]FAILED[/red]"
-            table.add_row(res.test_name, status_str, res.error_message or "OK")
+        out("\n[bold]Affected components[/]")
+        out(rich_escape(dependents_tree(report)))
 
+        out("\n[bold]Risk findings[/]")
+        for severity, title, where in findings(report):
+            out(f"- {_r(f'{severity} {title}')}" + (f" [dim]{_r(where)}[/]" if where else ""))
+        if not findings(report):
+            out(NO_RISKS)
+
+        if test_execution and test_execution.total:
+            out(f"\n[bold]Generated tests:[/] {outcome_summary(test_execution)}")
+            rows = outcome_rows(test_execution)
+            width = 3 if any(reason for *_, reason in rows) else 2
+            self._print_table(None, ("Status", "Test", "Reason")[:width], [row[:width] for row in rows])
+        elif report.suggested_tests:
+            out("\n[bold]Generated tests[/] (not run)")
+            for name in report.suggested_tests:
+                out(f"  {_r(name)}")
+        else:
+            out(f"\n{NO_TESTS}")
+
+    print_terminal_changeset_report = print_terminal_report
+
+    def _print_table(self, title: Optional[str], columns: Tuple[str, ...], rows: List[Tuple[str, ...]]):
+        styles = {"PASS": "green", "FAIL": "red", "SKIP": "yellow"}
+        table = Table(*columns, title=title)
+        for row in rows:
+            table.add_row(*map(_r, row), style=styles.get(row[0]))
         self.console.print(table)
 
-    def print_terminal_report(
-        self,
-        report: ImpactReport,
-        test_execution: Optional[TestSuiteExecution] = None,
-    ):
-        """Prints a rich colored terminal report for a single target."""
-        target_name = report.target_symbols[0] if report.target_symbols else Path(report.target_file).stem
+    # -------------------------------------------------------------------- markdown
 
-        header = Text()
-        header.append("Codebase Doctor - Impact & Risk Analysis\n", style="bold cyan")
-        header.append(f"Target: {report.target_file} ({target_name})\n", style="bold white")
-        header.append(f"Blast Radius Score: {report.blast_radius_score} / 100", style="bold yellow")
-        self.console.print(Panel(header, border_style="cyan"))
-
-        self.console.print("\n[bold green]Potentially affected:[/bold green]\n")
-        items = self._single_report_components(report, target_name)
-        tree_lines = format_dependency_tree(
-            f"[bold white]{target_name}[/bold white]",
-            [(f"[cyan]{name}[/cyan]", depth) for name, depth in items],
-            show_depth=False,
-        )
-        self.console.print("\n".join(tree_lines))
-
-        self.console.print("\n[bold red]Risk areas:[/bold red]")
-        if report.risk_areas:
-            for risk in report.risk_areas:
-                self.console.print(f"- {risk}")
-        else:
-            self.console.print("[dim]- No static or structural risks detected[/dim]")
-
-        self.console.print("\n[bold yellow]Suggested tests:[/bold yellow]")
-        for test_name in report.suggested_tests:
-            self.console.print(f"- [bold white]{test_name}[/bold white]")
-
-        if test_execution:
-            self._print_test_table(test_execution)
-
-    def generate_markdown(
-        self,
-        report: ImpactReport,
-        test_execution: Optional[TestSuiteExecution] = None,
-    ) -> str:
-        """Generates a GitHub-flavored Markdown report."""
-        target_name = report.target_symbols[0] if report.target_symbols else Path(report.target_file).stem
-        items = self._single_report_components(report, target_name)
-        tree_lines = format_dependency_tree(target_name, items, show_depth=False)
-
-        lines = [
-            f"# Codebase Doctor Report: `{report.target_file}`",
-            "",
-            f"**Target Symbol**: `{target_name}`  ",
-            f"**Blast Radius Score**: `{report.blast_radius_score} / 100`  ",
-            f"**Files Impacted**: `{len(report.affected_files)}`  ",
-            "",
-            "## Potentially Affected Components",
-            "```text",
-            *tree_lines,
-            "```",
-            "",
-            "## Risk Areas",
-        ]
-        if report.risk_areas:
-            for risk in report.risk_areas:
-                lines.append(f"- **{risk}**")
-        else:
-            lines.append("- *No static or structural risks detected.*")
-
-        lines.append("")
-        lines.append("## Suggested Tests")
-        for test in report.suggested_tests:
-            lines.append(f"- [ ] `{test}`")
-
-        if test_execution:
-            lines.append("")
-            lines.append("## Automated Test Execution Results")
-            skip_part = f" | **Skipped**: `{test_execution.skipped}`" if test_execution.skipped else ""
-            lines.append(
-                f"**Passed**: `{test_execution.passed}/{test_execution.total}`{skip_part} | **Duration**: `{test_execution.duration_sec}s`"
-            )
-            lines.append("")
-            lines.append("| Test Function | Status | Error |")
-            lines.append("| :--- | :--- | :--- |")
-            for res in test_execution.results:
-                status = "PASS" if res.passed else ("SKIPPED" if res.skipped else "FAIL")
-                lines.append(f"| `{res.test_name}` | {status} | {res.error_message or '-'} |")
-
-        return "\n".join(lines)
-
-    def _render_html_report(
-        self,
-        page_title: str,
-        heading: str,
-        target_label: str,
-        target_value: str,
-        score_label: str,
-        blast_radius_score: float,
-        tree_section_title: str,
-        tree_lines: List[str],
-        risk_section_title: str,
-        risk_areas: List[str],
-        suggested_tests: List[str],
-        test_execution: Optional[TestSuiteExecution] = None,
-        extra_meta: Optional[List[Tuple[str, str]]] = None,
-    ) -> str:
-        """Builds a self-contained HTML report with all dynamic values escaped."""
-        esc_page_title = html.escape(page_title, quote=True)
-        esc_heading = html.escape(heading, quote=True)
-        esc_target_label = html.escape(target_label, quote=True)
-        esc_target_value = html.escape(target_value, quote=True)
-        esc_score_label = html.escape(score_label, quote=True)
-        esc_tree_title = html.escape(tree_section_title, quote=True)
-        esc_risk_title = html.escape(risk_section_title, quote=True)
-
-        if blast_radius_score >= 60:
-            badge_class = "badge-high"
-        elif blast_radius_score >= 30:
-            badge_class = "badge-med"
-        else:
-            badge_class = "badge-low"
-
-        extra_meta_html = ""
-        if extra_meta:
-            extra_meta_html = "".join(
-                f"<p class='meta'><strong>{html.escape(k, quote=True)}:</strong> {html.escape(v, quote=True)}</p>"
-                for k, v in extra_meta
-            )
-
-        tree_body = "\n".join(html.escape(line, quote=True) for line in tree_lines)
-
-        if risk_areas:
-            risks_html = "".join(f"<li>{html.escape(r, quote=True)}</li>" for r in risk_areas)
-        else:
-            risks_html = "<li class='muted'>No static or structural risks detected.</li>"
-
-        if suggested_tests:
-            tests_html = "".join(
-                f"<li><code>{html.escape(t, quote=True)}</code></li>" for t in suggested_tests
-            )
-        else:
-            tests_html = "<li class='muted'>No suggested tests generated.</li>"
-
-        test_table_html = ""
-        if test_execution:
-            rows = "".join(
-                (
-                    "<tr>"
-                    f"<td><code>{html.escape(r.test_name, quote=True)}</code></td>"
-                    f"<td class='{'pass' if r.passed else ('skip' if r.skipped else 'fail')}'>{'PASS' if r.passed else ('SKIPPED' if r.skipped else 'FAIL')}</td>"
-                    f"<td>{html.escape(r.error_message or 'OK', quote=True)}</td>"
-                    "</tr>"
-                )
-                for r in test_execution.results
-            )
-            skip_summary = f", {test_execution.skipped} Skipped" if test_execution.skipped else ""
-            test_table_html = f"""
-    <section class="card">
-        <h3>Automated Test Results ({test_execution.passed}/{test_execution.total} Passed{skip_summary} in {test_execution.duration_sec}s)</h3>
-        <table>
-            <thead><tr><th>Test</th><th>Status</th><th>Details</th></tr></thead>
-            <tbody>{rows}</tbody>
-        </table>
-    </section>"""
-
-        return f"""<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>{esc_page_title}</title>
-    <style>
-        body {{
-            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-            background: #f8fafc;
-            color: #0f172a;
-            margin: 0;
-            padding: 2rem;
-            line-height: 1.5;
-        }}
-        .container {{ max-width: 960px; margin: 0 auto; }}
-        h1 {{ font-size: 1.5rem; font-weight: 700; color: #0f172a; margin: 0 0 1.25rem 0; }}
-        h2 {{ font-size: 1.1rem; font-weight: 600; color: #1e293b; margin: 0 0 0.75rem 0; }}
-        h3 {{ font-size: 1rem; font-weight: 600; color: #1e293b; margin: 0 0 0.75rem 0; }}
-        .card {{
-            background: #ffffff;
-            border: 1px solid #e2e8f0;
-            border-radius: 8px;
-            padding: 1.25rem 1.5rem;
-            margin-bottom: 1rem;
-        }}
-        .meta {{ margin: 0.35rem 0; color: #334155; font-size: 0.95rem; }}
-        .muted {{ color: #64748b; }}
-        code {{
-            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-            background: #f1f5f9;
-            color: #0f172a;
-            padding: 0.15rem 0.35rem;
-            border-radius: 4px;
-            font-size: 0.9em;
-        }}
-        .badge {{
-            display: inline-block;
-            padding: 0.2rem 0.65rem;
-            border-radius: 9999px;
-            font-weight: 600;
-            font-size: 0.875rem;
-        }}
-        .badge-high {{ background: #fee2e2; color: #991b1b; border: 1px solid #fecaca; }}
-        .badge-med {{ background: #fef3c7; color: #92400e; border: 1px solid #fde68a; }}
-        .badge-low {{ background: #dcfce7; color: #166534; border: 1px solid #bbf7d0; }}
-        .tree {{
-            background: #f1f5f9;
-            border: 1px solid #e2e8f0;
-            border-radius: 6px;
-            padding: 1rem;
-            margin: 0;
-            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-            font-size: 0.875rem;
-            color: #0f172a;
-            overflow-x: auto;
-            white-space: pre;
-        }}
-        ul {{ margin: 0; padding-left: 1.25rem; }}
-        li {{ margin: 0.3rem 0; }}
-        table {{ width: 100%; border-collapse: collapse; margin-top: 0.5rem; font-size: 0.9rem; }}
-        th, td {{ padding: 0.6rem 0.75rem; text-align: left; border-bottom: 1px solid #e2e8f0; }}
-        th {{ background: #f8fafc; color: #475569; font-weight: 600; }}
-        .pass {{ color: #15803d; font-weight: 600; }}
-        .skip {{ color: #b45309; font-weight: 600; }}
-        .fail {{ color: #b91c1c; font-weight: 600; }}
-        .footer {{ margin-top: 1.5rem; font-size: 0.8rem; color: #64748b; text-align: center; }}
-    </style>
-</head>
-<body>
-<div class="container">
-    <h1>{esc_heading}</h1>
-    <section class="card">
-        <h2>{esc_target_label}: <code>{esc_target_value}</code></h2>
-        {extra_meta_html}
-        <p class="meta">{esc_score_label}: <span class="badge {badge_class}">{blast_radius_score} / 100</span></p>
-    </section>
-
-    <section class="card">
-        <h3>{esc_tree_title}</h3>
-        <pre class="tree">{tree_body}</pre>
-    </section>
-
-    <section class="card">
-        <h3>{esc_risk_title}</h3>
-        <ul>{risks_html}</ul>
-    </section>
-
-    <section class="card">
-        <h3>Suggested Tests</h3>
-        <ul>{tests_html}</ul>
-    </section>
-    {test_table_html}
-    <footer class="footer">Generated by Codebase Doctor static impact analysis.</footer>
-</div>
-</body>
-</html>"""
-
-    def export_html(
-        self,
-        report: ImpactReport,
-        output_file: Path,
-        test_execution: Optional[TestSuiteExecution] = None,
-    ):
-        """Exports a self-contained HTML report for a single change target."""
-        target_name = report.target_symbols[0] if report.target_symbols else Path(report.target_file).stem
-        items = self._single_report_components(report, target_name)
-        tree_lines = format_dependency_tree(target_name, items, show_depth=False)
-
-        html_doc = self._render_html_report(
-            page_title=f"Codebase Doctor - {target_name}",
-            heading="Codebase Doctor Impact Report",
-            target_label="Target",
-            target_value=f"{report.target_file} ({target_name})",
-            score_label="Blast Radius Score",
-            blast_radius_score=report.blast_radius_score,
-            tree_section_title="Potentially Affected Components",
-            tree_lines=tree_lines,
-            risk_section_title="Risk Areas",
-            risk_areas=report.risk_areas,
-            suggested_tests=report.suggested_tests,
-            test_execution=test_execution,
-            extra_meta=[("Impacted Files", str(len(report.affected_files)))],
-        )
-        output_file.parent.mkdir(parents=True, exist_ok=True)
-        output_file.write_text(html_doc, encoding="utf-8")
-
-    def print_terminal_changeset_report(
-        self,
-        report: ChangesetImpactReport,
-        test_execution: Optional[TestSuiteExecution] = None,
-    ):
-        """Prints a rich colored terminal report for a multi-file git changeset."""
-        file_count = len(report.changed_files)
-        files_preview = ", ".join(Path(f).name for f in report.changed_files[:3])
-        if file_count > 3:
-            files_preview += f", +{file_count - 3} more"
-
-        header = Text()
-        header.append("Codebase Doctor - Changeset Impact & Risk Analysis\n", style="bold cyan")
-        header.append(f"Changed Files ({file_count}): {files_preview}\n", style="bold white")
-        if report.base_ref:
-            header.append(f"Diff Base: {report.base_ref}\n", style="dim")
-        header.append(f"Aggregated Blast Radius Score: {report.blast_radius_score} / 100", style="bold yellow")
-        self.console.print(Panel(header, border_style="cyan"))
-
-        files_table = Table(title="Modified Files in Changeset")
-        files_table.add_column("File Path", style="cyan")
-        files_table.add_column("Target Symbols / Scope", style="green")
-        for f in report.changed_files:
-            rep = report.per_file_reports.get(f)
-            syms = ", ".join(rep.target_symbols[:3]) if rep and rep.target_symbols else "-"
-            files_table.add_row(f, syms)
-        self.console.print(files_table)
-
-        self.console.print("\n[bold green]Potentially affected downstream dependents:[/bold green]\n")
-        prominent = self._changeset_components(report)
-        root_label = f"[bold white]Changeset ({file_count} files modified)[/bold white]"
-        tree_lines = format_dependency_tree(
-            root_label,
-            [(f"[cyan]{name}[/cyan]", depth) for name, depth in prominent],
-            show_depth=True,
-            empty_label="[dim](No external downstream components affected)[/dim]",
-        )
-        self.console.print("\n".join(tree_lines))
-
-        self.console.print("\n[bold red]Aggregated Risk areas:[/bold red]")
-        if report.risk_areas:
-            for risk in report.risk_areas:
-                self.console.print(f"- {risk}")
-        else:
-            self.console.print("[dim]- No high-risk architectural patterns detected[/dim]")
-
-        self.console.print("\n[bold yellow]Suggested verification tests:[/bold yellow]")
-        for test_name in report.suggested_tests:
-            self.console.print(f"- [bold white]{test_name}[/bold white]")
-
-        if test_execution:
-            self._print_test_table(test_execution)
+    def generate_markdown(self, report: ImpactReport, test_execution: Optional[TestSuiteExecution] = None) -> str:
+        lines = [f"# Codebase Doctor report: {md_code(report.target_file)}", "", self._md_summary(report, test_execution)]
+        for title, body in self._md_sections(report, test_execution):
+            lines += ["", f"## {title}", "", body]
+        return "\n".join(lines) + "\n"
 
     def generate_pr_markdown(
         self,
@@ -412,162 +251,155 @@ class ReportGenerator:
         test_execution: Optional[TestSuiteExecution] = None,
         diff_stat: Optional[str] = None,
     ) -> str:
-        """Generates a comprehensive GitHub PR review comment in Markdown."""
-        file_count = len(report.changed_files)
-        base_desc = report.base_ref or "working tree (uncommitted)"
+        """GitHub PR comment: summary and checklist first, details collapsed."""
+        lines = ["# Codebase Doctor: change impact", "", self._md_summary(report, test_execution)]
+        checks = self._md_checklist(report, test_execution)
+        if checks:
+            lines += ["", "## What to check", "", *checks]
 
-        badge_color = "red" if report.blast_radius_score >= 60 else ("yellow" if report.blast_radius_score >= 30 else "green")
-        badge = f"**{report.blast_radius_score} / 100** ({badge_color.upper()})"
+        sections = self._md_sections(report, test_execution)
+        stat = (diff_stat or report.diff_stat or "").strip()
+        if stat:
+            sections.append(("Diff stat", md_block("\n".join(map(one_line, stat.splitlines()[:MAX_ROWS])))))
+        for title, body in sections:
+            lines += ["", "<details>", f"<summary>{title}</summary>", "", body, "", "</details>"]
+        return "\n".join(lines + ["", "*Generated by codebase-doctor*", ""])
 
-        test_summary = "Not Run"
-        test_status = "Manual"
-        if test_execution:
-            if test_execution.skipped:
-                test_summary = (
-                    f"{test_execution.passed}/{test_execution.total} Passed, "
-                    f"{test_execution.skipped} Skipped ({test_execution.duration_sec}s)"
-                )
-            else:
-                test_summary = f"{test_execution.passed}/{test_execution.total} Passed ({test_execution.duration_sec}s)"
-            if test_execution.failed > 0:
-                test_status = f"FAIL ({test_execution.failed})"
-            elif test_execution.passed == 0 and test_execution.skipped > 0:
-                test_status = f"SKIPPED ({test_execution.skipped})"
-            else:
-                test_status = "PASS"
+    @staticmethod
+    def _md_summary(report: Report, execution: Optional[TestSuiteExecution]) -> str:
+        files, against = _changed_files(report), ""
+        if isinstance(report, ChangesetImpactReport):
+            against = f", compared with {md_code(report.base_ref)}" if report.base_ref else ""
+        changed = md_code(files[0]) if len(files) == 1 else _count(len(files), "file")
+        return "\n".join([
+            f"**Blast Radius: {report.blast_radius_score}%** of other non-test files "
+            f"({_count(len(report.affected_files), 'file')}) could be affected.",
+            "",
+            f"- Changed: {changed}{against}",
+            f"- Generated tests: {outcome_summary(execution)}",
+            f"- Risk findings: {len(findings(report))}",
+        ])
 
-        lines = [
-            "# AI Codebase Doctor - PR Blast Radius Assessment",
-            "",
-            f"> Evaluated changeset against `{base_desc}` across **{file_count}** modified file{'s' if file_count != 1 else ''}.",
-            "",
-            "## Executive Summary",
-            "| Metric | Value | Status |",
-            "| :--- | :--- | :--- |",
-            f"| **Aggregated Blast Radius** | {badge} | {'High Ripple Effect' if report.blast_radius_score >= 60 else ('Moderate' if report.blast_radius_score >= 30 else 'Contained')} |",
-            f"| **Files Modified** | `{file_count}` files | Changeset |",
-            f"| **Direct / Indirect Dependents** | `{len(report.affected_components)}` components | Impacted |",
-            f"| **Downstream Files Impacted** | `{len(report.affected_files)}` files | Dependencies |",
-            f"| **Risk Areas Identified** | `{len(report.risk_areas)}` areas | Warnings |",
-            f"| **Test Verification Suite** | `{test_summary}` | {test_status} |",
-            "",
-            "### Modified Files in this Changeset:",
+    @staticmethod
+    def _md_checklist(report: ChangesetImpactReport, execution: Optional[TestSuiteExecution]) -> List[str]:
+        """Failing tests, then the files that depend on the change, then the tests that cover it."""
+        failing = [row for row in outcome_rows(execution) if row[0] == "FAIL"] if execution else []
+        checks = [
+            f"- [ ] Failing test {md_code(name)}" + (f": {md_code(reason)}" if reason else "")
+            for _, name, reason in failing
         ]
+        by_file: Dict[str, List[Dependent]] = defaultdict(list)
+        for d in dependents(report):
+            by_file[d.file].append(d)
+        calls = _call_lines(report)
+        # Files with known call sites first: those are where a signature change breaks.
+        for f in sorted(by_file, key=lambda f: (f not in calls, min(d.depth for d in by_file[f]), f)):
+            names = ", ".join(md_code(d.name) for d in by_file[f] if d.name != f)
+            where = f"calls the changed code at line{'s' * (len(calls[f]) > 1)} " + ", ".join(map(str, calls[f])) if f in calls else (
+                "depends on the changed code" + (" indirectly" if min(d.depth for d in by_file[f]) > 1 else "")
+            )
+            checks.append(f"- [ ] {md_code(f)}" + (f" ({names})" if names else "") + f" {where}")
+        checks += [f"- [ ] Run {md_code(f)}, which uses the changed code" for f in report.affected_test_files]
+        return _capped(checks)
 
-        for f in report.changed_files:
-            rep = report.per_file_reports.get(f)
-            sym_count = len(rep.target_symbols) if rep else 0
-            lines.append(f"- `{f}` ({sym_count} symbols indexed)")
+    @staticmethod
+    def _md_sections(report: Report, execution: Optional[TestSuiteExecution]) -> List[Tuple[str, str]]:
+        sections = []
+        if isinstance(report, ChangesetImpactReport):
+            sections.append((f"Changed files ({len(report.changed_files)})", "\n".join(_capped([
+                f"- {md_code(f)}: {md_text(change_scope(report.per_file_reports.get(f)))}" for f in report.changed_files
+            ]))))
 
-        if diff_stat or report.diff_stat:
-            stat_content = diff_stat or report.diff_stat
-            lines.extend([
-                "",
-                "<details>",
-                "<summary><b>Git Diff Stat</b> (click to expand)</summary>",
-                "",
-                "```text",
-                stat_content.strip(),
-                "```",
-                "</details>",
-            ])
+        tree = dependents_tree(report).splitlines()
+        hidden = len(tree) - 1 - MAX_ROWS
+        if hidden > 0:
+            tree = tree[:MAX_ROWS + 1] + [f" ... and {hidden} more"]
+        sections.append((f"Affected components ({len(dependents(report))})", md_block("\n".join(tree))))
 
-        prominent = self._changeset_components(report)
-        files_label = ", ".join(Path(f).name for f in report.changed_files[:3])
-        if file_count > 3:
-            files_label += f", +{file_count - 3} more"
-        tree_lines = format_dependency_tree(
-            f"Changeset ({file_count} files: {files_label})",
-            prominent,
-            show_depth=True,
-            empty_label="(No external downstream components affected)",
-        )
+        risks = [
+            f"- {f'**{severity}** ' if severity else ''}{md_text(title)}" + (f" at {md_code(where)}" if where else "")
+            for severity, title, where in findings(report)
+        ]
+        sections.append((f"Risk findings ({len(risks)})", "\n".join(_capped(risks)) or NO_RISKS))
 
-        lines.extend([
-            "",
-            "## Combined Blast Radius & Ripple Effect",
-            "```text",
-            *tree_lines,
-            "```",
-            "",
-            "## Identified Architectural & Logic Risk Areas",
-        ])
-        if report.risk_areas:
-            for r in report.risk_areas:
-                lines.append(f"- **{r}**")
+        if execution and execution.results:
+            rows = [f"| {s} | {md_cell(name)} | {md_cell(why)} |" for s, name, why in outcome_rows(execution)]
+            tests = "\n".join(["| Status | Test | Reason |", "| :--- | :--- | :--- |", *rows[:MAX_ROWS]])
+            if len(rows) > MAX_ROWS:
+                tests += f"\n\n{len(rows) - MAX_ROWS} more not shown."
         else:
-            lines.append("- *No high-risk architectural anomalies detected.*")
+            tests = "\n".join(_capped([f"- {md_code(t)}" for t in report.suggested_tests])) or NO_TESTS
+        sections.append((f"Generated tests: {outcome_summary(execution)}", tests))
+        return sections
 
-        lines.extend([
-            "",
-            "## Suggested Verification Tests",
-            "Reviewers and CI should ensure coverage for:",
-        ])
-        for t in report.suggested_tests:
-            lines.append(f"- [ ] `{t}`")
+    # ------------------------------------------------------------------------ html
 
-        if test_execution:
-            skip_part = f", {test_execution.skipped} Skipped" if test_execution.skipped else ""
-            lines.extend([
-                "",
-                "## Automated Test Execution Results",
-                f"**Result**: `{test_execution.passed}/{test_execution.total} Passed{skip_part}` in `{test_execution.duration_sec}s`",
-                "",
-                "| Test Function | Status | Error Details |",
-                "| :--- | :--- | :--- |",
-            ])
-            for res in test_execution.results:
-                status = "PASS" if res.passed else ("SKIPPED" if res.skipped else "FAIL")
-                lines.append(f"| `{res.test_name}` | {status} | {res.error_message or '-'} |")
-
-        lines.extend([
-            "",
-            "## Reviewer Recommendations",
-            "- [ ] Check interface contract stability between modified files and downstream dependents.",
-            "- [ ] Validate boundary conditions in detected risk areas before merging.",
-            "- [ ] Ensure CI runs all generated and regression test suites.",
-            "",
-            "---",
-            "*Generated by Codebase Doctor static impact analysis.*",
-        ])
-
-        return "\n".join(lines)
-
-    def export_changeset_html(
-        self,
-        report: ChangesetImpactReport,
-        output_file: Path,
-        test_execution: Optional[TestSuiteExecution] = None,
-    ):
-        """Exports a self-contained HTML report for a git changeset."""
-        file_count = len(report.changed_files)
-        files_label = ", ".join(Path(f).name for f in report.changed_files[:3])
-        if file_count > 3:
-            files_label += f", +{file_count - 3} more"
-
-        prominent = self._changeset_components(report)
-        tree_lines = format_dependency_tree(
-            f"Changeset ({file_count} files: {files_label})",
-            prominent,
-            show_depth=True,
-            empty_label="(No external downstream components affected)",
-        )
-
-        extra_meta = [("Diff Base", report.base_ref or "working tree")]
-        html_content = self._render_html_report(
-            page_title="Codebase Doctor - Changeset Report",
-            heading="Codebase Doctor - Changeset Report",
-            target_label=f"Modified Files ({file_count})",
-            target_value=", ".join(report.changed_files),
-            score_label="Aggregated Blast Radius Score",
-            blast_radius_score=report.blast_radius_score,
-            tree_section_title="Potentially Affected Downstream Components",
-            tree_lines=tree_lines,
-            risk_section_title="Combined Risk Areas",
-            risk_areas=report.risk_areas,
-            suggested_tests=report.suggested_tests,
-            test_execution=test_execution,
-            extra_meta=extra_meta,
-        )
+    def export_html(self, report: Report, output_file: Path, test_execution: Optional[TestSuiteExecution] = None):
         output_file.parent.mkdir(parents=True, exist_ok=True)
-        output_file.write_text(html_content, encoding="utf-8")
+        output_file.write_text(self.render_html(report, test_execution), encoding="utf-8")
+
+    export_changeset_html = export_html
+
+    def render_html(self, report: Report, execution: Optional[TestSuiteExecution] = None) -> str:
+        """Self-contained HTML page: no scripts and no external requests."""
+        base = getattr(report, "base_ref", None)
+        body = [
+            "<h1>Codebase Doctor report</h1>",
+            f"<p>Target: <code>{_h(_title(report))}</code>"
+            + (f", compared with <code>{_h(base)}</code>" if base else "") + "</p>",
+            f"<p><strong>Blast radius: {report.blast_radius_score}%</strong> of other non-test files "
+            f"({_count(len(report.affected_files), 'file')}) could be affected.</p>",
+        ]
+        if isinstance(report, ChangesetImpactReport):
+            body.append(_html_table("Changed files", ("File", "Changed"), [
+                (f, change_scope(report.per_file_reports.get(f))) for f in report.changed_files
+            ]))
+        body.append(_html_table("Affected components", ("Component", "File", "Depth"), [
+            (d.name, d.file, str(d.depth or "")) for d in dependents(report)
+        ], NO_DEPENDENTS))
+        body.append(_html_table("Risk findings", ("Severity", "Finding", "Location"), findings(report), NO_RISKS))
+        if execution and execution.results:
+            body.append(_html_table(
+                f"Generated tests: {outcome_summary(execution)}", ("Status", "Test", "Reason"), outcome_rows(execution)
+            ))
+        else:
+            body.append(_html_table(
+                f"Generated tests: {outcome_summary(execution)}", ("Test",), [(t,) for t in report.suggested_tests], NO_TESTS
+            ))
+        return _PAGE.substitute(title=_h(_title(report)), body="\n".join(body))
+
+
+def _html_table(title: str, columns: Tuple[str, ...], rows: List[Tuple[str, ...]], empty: str = "") -> str:
+    if not rows:
+        return f"<h2>{_h(title)}</h2>\n<p>{_h(empty)}</p>"
+    head = "".join(f"<th>{_h(c)}</th>" for c in columns)
+    body = "\n".join(
+        (f'<tr class="{row[0].lower()}">' if row[0] in ("PASS", "FAIL", "SKIP") else "<tr>")
+        + "".join(f"<td>{_h(cell)}</td>" for cell in row) + "</tr>"
+        for row in rows
+    )
+    return f"<h2>{_h(title)}</h2>\n<table>\n<tr>{head}</tr>\n{body}\n</table>"
+
+
+_PAGE = Template("""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Codebase Doctor: $title</title>
+<style>
+body { font: 15px/1.5 system-ui, sans-serif; color: #1e293b; max-width: 960px; margin: 2rem auto; padding: 0 1rem; }
+h1 { font-size: 1.5rem; } h2 { font-size: 1.1rem; margin-top: 2rem; }
+table { width: 100%; border-collapse: collapse; }
+th, td { padding: 6px 10px; text-align: left; vertical-align: top; border-bottom: 1px solid #e2e8f0; overflow-wrap: anywhere; }
+th { color: #475569; font-size: 0.85rem; }
+td, code { font-family: ui-monospace, Consolas, monospace; font-size: 0.85rem; }
+.pass td:first-child { color: #15803d; } .fail td:first-child { color: #b91c1c; } .skip td:first-child { color: #a16207; }
+</style>
+</head>
+<body>
+$body
+</body>
+</html>
+""")

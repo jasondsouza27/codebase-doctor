@@ -1,222 +1,136 @@
 """
-Automated Test Runner
-Executes Pytest in a subprocess, parses stdout/stderr, and returns structured execution metrics.
+Runs pytest in a subprocess and reads the outcome of each test from its JUnit XML report.
 """
 
 import os
-import re
 import subprocess
 import sys
+import tempfile
 import time
+import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Sequence, Union
 
 from codebase_doctor.models import TestResult, TestSuiteExecution
+
+NO_TESTS_COLLECTED = 5  # pytest exit code
 
 
 class TestRunner:
     """Executes pytest suites and captures structured test outcomes."""
     __test__ = False
 
-    def __init__(
-        self,
-        repo_root: Optional[Path] = None,
-        scan_root: Optional[Path] = None,
-        extra_python_paths: Optional[List[Path]] = None,
-    ):
-        self.repo_root = Path(repo_root).resolve() if repo_root else Path.cwd().resolve()
-        self.scan_root = Path(scan_root).resolve() if scan_root else self.repo_root
-        self.extra_python_paths = [Path(p).resolve() for p in (extra_python_paths or [])]
+    def __init__(self, repo_root: Optional[Path] = None):
+        self.repo_root = repo_root or Path.cwd()
 
-    def _candidate_venv_dirs(self) -> List[Path]:
-        dirs: List[Path] = [self.repo_root / ".venv", self.repo_root / "venv"]
-        if self.scan_root != self.repo_root:
-            dirs.extend([self.scan_root / ".venv", self.scan_root / "venv"])
-        return dirs
-
-    @staticmethod
-    def _python_in_venv(venv_dir: Path) -> List[Path]:
-        if sys.platform == "win32":
-            return [
-                venv_dir / "Scripts" / "python.exe",
-                venv_dir / "bin" / "python",
-            ]
-        return [
-            venv_dir / "bin" / "python",
-            venv_dir / "bin" / "python3",
-            venv_dir / "Scripts" / "python.exe",
-        ]
-
-    def resolve_python_executable(self) -> str:
+    def run_tests(
+        self, target_path: Union[Path, Sequence[Path]], timeout_seconds: int = 120
+    ) -> TestSuiteExecution:
         """
-        Resolves the Python interpreter for pytest execution.
-        Checks repo_root/.venv and repo_root/venv (with pytest available) before sys.executable.
-        """
-        for venv_dir in self._candidate_venv_dirs():
-            if not venv_dir.is_dir():
-                continue
-            for candidate in self._python_in_venv(venv_dir):
-                if not (candidate.exists() and candidate.is_file()):
-                    continue
-                try:
-                    probe = subprocess.run(
-                        [str(candidate), "-m", "pytest", "--version"],
-                        capture_output=True,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        timeout=5,
-                        check=False,
-                    )
-                    if probe.returncode == 0:
-                        return str(candidate)
-                except Exception:
-                    continue
-        return sys.executable
+        Runs pytest on one or more files/directories.
 
-    def _build_pythonpath(self, existing: str) -> str:
-        """Builds PYTHONPATH including scan_root, repo_root, and any existing entries."""
-        entries: List[str] = []
-        for path_obj in [self.scan_root, self.repo_root, *self.extra_python_paths]:
-            path_str = str(path_obj)
-            if path_str and path_str not in entries:
-                entries.append(path_str)
-        if existing:
-            for item in existing.split(os.pathsep):
-                if item and item not in entries:
-                    entries.append(item)
-        return os.pathsep.join(entries)
-
-    def run_tests(self, target_path: Path, timeout_seconds: int = 60) -> TestSuiteExecution:
+        Setup, teardown and collection errors count as failures. If pytest times out or
+        stops before writing a report, the result is a single failed entry that says why.
         """
-        Runs pytest on the specified file or directory and parses the results.
-        """
-        start_time = time.time()
-        python_exe = self.resolve_python_executable()
-        cmd = [python_exe, "-m", "pytest", "-v", "--tb=short", str(target_path)]
+        paths = [target_path] if isinstance(target_path, (str, Path)) else list(target_path)
+        label = ", ".join(map(str, paths))
 
         env = os.environ.copy()
-        env["PYTHONPATH"] = self._build_pythonpath(env.get("PYTHONPATH", ""))
+        repo_str = str(self.repo_root.resolve())
+        env["PYTHONPATH"] = f"{repo_str}{os.pathsep}{env.get('PYTHONPATH', '')}"
+        env.setdefault("PYTHONIOENCODING", "utf-8")
 
-        try:
-            proc = subprocess.run(
-                cmd,
-                cwd=str(self.repo_root),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout_seconds,
-                env=env,
-                check=False,
-            )
+        start = time.perf_counter()
+        with tempfile.TemporaryDirectory(prefix="codebase_doctor_", ignore_cleanup_errors=True) as tmp:
+            report = Path(tmp) / "report.xml"
+            cmd = [
+                sys.executable, "-m", "pytest", "-v", "--tb=short", "-p", "no:cacheprovider",
+                f"--junitxml={report}", *map(str, paths),
+            ]
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    cwd=str(self.repo_root),
+                    capture_output=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=timeout_seconds,
+                    env=env,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired as e:
+                output = e.stdout or ""
+                if isinstance(output, bytes):
+                    output = output.decode("utf-8", errors="replace")
+                message = f"Test execution timed out after {timeout_seconds}s"
+                return _failed_run(label, message, time.perf_counter() - start, f"{message}\n{output}")
+            except OSError as e:
+                return _failed_run(label, str(e), time.perf_counter() - start, str(e))
+
+            duration = time.perf_counter() - start
             raw_output = proc.stdout + "\n" + proc.stderr
-            duration = time.time() - start_time
-            return self._parse_pytest_output(raw_output, duration)
-        except subprocess.TimeoutExpired:
-            duration = time.time() - start_time
-            return TestSuiteExecution(
-                total=1,
-                passed=0,
-                failed=1,
-                skipped=0,
-                duration_sec=duration,
-                results=[
-                    TestResult(
-                        test_name=str(target_path),
-                        passed=False,
-                        duration_sec=duration,
-                        error_message=f"Test execution timed out after {timeout_seconds}s",
-                    )
-                ],
-                raw_output=f"Timeout after {timeout_seconds} seconds.",
-            )
-        except Exception as e:
-            duration = time.time() - start_time
-            return TestSuiteExecution(
-                total=1,
-                passed=0,
-                failed=1,
-                skipped=0,
-                duration_sec=duration,
-                results=[
-                    TestResult(
-                        test_name=str(target_path),
-                        passed=False,
-                        duration_sec=duration,
-                        error_message=str(e),
-                    )
-                ],
-                raw_output=str(e),
-            )
+            try:
+                cases = list(ET.parse(report).iter("testcase"))
+            except (OSError, ET.ParseError):
+                cases = []
 
-    def _parse_pytest_output(self, output: str, duration: float) -> TestSuiteExecution:
-        """Parses Pytest verbose output to extract individual test statuses."""
-        results: List[TestResult] = []
-        passed = 0
-        failed = 0
-        skipped = 0
+        if not cases and proc.returncode not in (0, NO_TESTS_COLLECTED):
+            reason = _first_line(proc.stderr) or f"pytest exited with code {proc.returncode}"
+            return _failed_run(label, reason, duration, raw_output)
 
-        # Pattern: test_file.py::test_name PASSED / FAILED / SKIPPED / ERROR
-        line_pattern = re.compile(r"^(.*?)::(.*?)\s+(PASSED|FAILED|SKIPPED|ERROR)(.*)$")
-
-        for line in output.splitlines():
-            line_clean = line.strip()
-            match = line_pattern.match(line_clean)
-            if match:
-                _, test_fn, status, _ = match.groups()
-                is_pass = status == "PASSED"
-                if is_pass:
-                    passed += 1
-                elif status in ("FAILED", "ERROR"):
-                    failed += 1
-                else:
-                    skipped += 1
-
-                results.append(
-                    TestResult(
-                        test_name=test_fn,
-                        passed=is_pass,
-                        duration_sec=0.01,
-                        error_message=None if is_pass else f"Status: {status}",
-                    )
-                )
-
-        total = passed + failed + skipped
-
-        # Summary line fallback if verbose item lines weren't caught (e.g. collection errors)
-        if total == 0:
-            lower_out = output.lower()
-            pass_match = re.search(r"(\d+)\s+passed", lower_out)
-            if pass_match:
-                passed = int(pass_match.group(1))
-            fail_match = re.search(r"(\d+)\s+failed", lower_out)
-            if fail_match:
-                failed += int(fail_match.group(1))
-            err_match = re.search(r"(\d+)\s+errors?", lower_out)
-            if err_match:
-                failed += int(err_match.group(1))
-            skip_match = re.search(r"(\d+)\s+skipped", lower_out)
-            if skip_match:
-                skipped += int(skip_match.group(1))
-            total = passed + failed + skipped
-
-            if failed > 0 and not results:
-                results.append(
-                    TestResult(
-                        test_name="pytest_collection",
-                        passed=False,
-                        duration_sec=round(duration, 3),
-                        error_message="Status: ERROR",
-                    )
-                )
-
+        results = [_result_from(case) for case in cases]
+        skipped = sum(case.find("skipped") is not None for case in cases)
+        passed = sum(r.passed for r in results)
         return TestSuiteExecution(
-            total=total,
+            total=len(results),
             passed=passed,
-            failed=failed,
+            failed=len(results) - passed - skipped,
             skipped=skipped,
             duration_sec=round(duration, 3),
             results=results,
-            raw_output=output,
+            raw_output=raw_output,
         )
+
+
+def _result_from(case: ET.Element) -> TestResult:
+    problem = None
+    for tag in ("failure", "error", "skipped"):
+        node = case.find(tag)
+        if node is not None:
+            problem = _problem_message(tag, node)
+            break
+    return TestResult(
+        test_name=case.get("name", ""),
+        passed=problem is None,
+        duration_sec=float(case.get("time") or 0.0),
+        error_message=problem,
+    )
+
+
+def _problem_message(tag: str, node: ET.Element) -> str:
+    """One-line reason; the full traceback stays in raw_output."""
+    message = _first_line(node.get("message", ""))
+    if tag == "skipped":
+        return f"Skipped: {message}" if message else "Skipped"
+    if message == "collection failure":
+        # The attribute says nothing useful; the exception is on the last "E" line of the body.
+        errors: List[str] = [line[1:].strip() for line in (node.text or "").splitlines() if line.startswith("E ")]
+        return f"Collection error: {errors[-1]}" if errors else "Collection error"
+    return message or f"Test {tag}"
+
+
+def _first_line(text: str) -> str:
+    return next((line.strip() for line in text.splitlines() if line.strip()), "")
+
+
+def _failed_run(label: str, message: str, duration: float, raw_output: str) -> TestSuiteExecution:
+    duration = round(duration, 3)
+    return TestSuiteExecution(
+        total=1,
+        passed=0,
+        failed=1,
+        skipped=0,
+        duration_sec=duration,
+        results=[TestResult(test_name=label, passed=False, duration_sec=duration, error_message=message)],
+        raw_output=raw_output,
+    )

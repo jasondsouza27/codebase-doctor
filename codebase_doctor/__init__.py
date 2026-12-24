@@ -1,10 +1,9 @@
 """
-AI Codebase Doctor
-A deep code intelligence system that parses codebases, builds dependency graphs,
-predicts change blast radiuses, finds risks, and auto-generates & runs tests.
+Codebase Doctor: builds a dependency graph of a repository, shows what a change
+can affect, generates call-site contract tests, and runs static risk checks.
 """
 
-__version__ = "1.0.0"
+__version__ = "0.2.0"
 
 from codebase_doctor.doctor import CodebaseDoctor
 from codebase_doctor.graph import CodeGraph

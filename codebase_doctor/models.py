@@ -5,7 +5,8 @@ Defines all domain entities for AST parsing, Graph modeling, Impact analysis, an
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Dict, List, Optional, Set
+from pathlib import Path
+from typing import Any, Dict, List, Optional
 
 
 class SymbolType(str, Enum):
@@ -162,11 +163,16 @@ class ImpactReport:
     suggested_tests: List[str]
     detailed_risks: List[RiskItem] = field(default_factory=list)
     affected_test_files: List[str] = field(default_factory=list)
+    # When whole_file is False, only these qualified symbols changed (from a diff).
+    changed_symbols: List[str] = field(default_factory=list)
+    whole_file: bool = True
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "target_file": self.target_file,
             "target_symbols": self.target_symbols,
+            "changed_symbols": self.changed_symbols,
+            "whole_file": self.whole_file,
             "affected_components": [c.to_dict() for c in self.affected_components],
             "affected_files": self.affected_files,
             "blast_radius_score": self.blast_radius_score,
@@ -227,23 +233,6 @@ class TestResult:
     error_message: Optional[str] = None
     stdout: Optional[str] = None
 
-    @property
-    def skipped(self) -> bool:
-        """Returns True when this test outcome represents a skipped test."""
-        if self.passed or not self.error_message:
-            return False
-        msg = self.error_message.strip().upper()
-        return msg == "STATUS: SKIPPED" or msg == "SKIPPED" or msg.startswith("SKIPPED:")
-
-    @property
-    def status(self) -> str:
-        """Returns canonical test status label: 'PASS', 'SKIP', or 'FAIL'."""
-        if self.passed:
-            return "PASS"
-        if self.skipped:
-            return "SKIP"
-        return "FAIL"
-
     def to_dict(self) -> Dict[str, Any]:
         return {
             "test_name": self.test_name,
@@ -280,3 +269,16 @@ class TestSuiteExecution:
             "pass_rate": self.pass_rate,
             "results": [r.to_dict() for r in self.results],
         }
+
+
+def is_test_path(path: str) -> bool:
+    p = Path(path.replace("\\", "/"))
+    name = p.name.lower()
+    stem = p.stem.lower()
+    return (
+        name.startswith("test_")
+        or stem.endswith("_test")
+        or ".test." in name
+        or ".spec." in name
+        or any(part.lower() in ("tests", "test", "__tests__", "spec") for part in p.parts[:-1])
+    )

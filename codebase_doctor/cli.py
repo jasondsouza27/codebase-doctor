@@ -1,8 +1,4 @@
-"""
-Codebase Doctor CLI
-Provides repository cloning, structural scanning, change impact analysis,
-Graph-RAG Q&A, risk auditing, and git diff inspection.
-"""
+"""Command line interface."""
 
 import sys
 from pathlib import Path
@@ -10,268 +6,177 @@ from typing import Optional
 
 import click
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 from codebase_doctor.doctor import CodebaseDoctor
+from codebase_doctor.repo_manager import RepoManager
+
+if sys.platform == "win32":
+    # Tree-drawing characters fail on legacy code pages when output is piped.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
 
 console = Console(highlight=False)
+repo_option = click.option("--repo", "-r", default=".", show_default=True, help="Path to the repository, or a Git URL")
 
 
-def _configure_stdio_utf8() -> None:
-    """Configures UTF-8 stdout/stderr on Windows during CLI execution (never at import time)."""
-    if sys.platform == "win32":
-        for stream in (sys.stdout, sys.stderr):
-            if hasattr(stream, "reconfigure"):
-                try:
-                    stream.reconfigure(encoding="utf-8")
-                except Exception:
-                    pass
+def _open(repo: str) -> CodebaseDoctor:
+    try:
+        return CodebaseDoctor(repo_path=repo, console=console)
+    except Exception as exc:
+        raise click.ClickException(f"Can't open {repo}: {exc}") from exc
+
+
+def _save(path: Optional[str], text: str) -> None:
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(text, encoding="utf-8")
+    console.print(f"Saved {escape(str(out))}")
 
 
 @click.group()
-def main() -> None:
-    """Codebase Knowledge Graph: Understand architecture, blast radiuses, and risks."""
-    _configure_stdio_utf8()
+@click.version_option(package_name="codebase-doctor")
+def main():
+    """Shows what a code change can break, and checks it."""
 
 
 @main.command()
 @click.argument("url")
-@click.option("--target", "-t", default=None, help="Target local directory to clone into")
-@click.option("--refresh", is_flag=True, default=False, help="Refresh an already cached repository checkout")
-def clone(url: str, target: Optional[str], refresh: bool) -> None:
-    """Clones a remote GitHub/Git repository for analysis."""
-    console.print(f"[bold cyan]Cloning repository:[/] {url}")
-    from codebase_doctor.repo_manager import RepoManager
-
-    mgr = RepoManager(root_path=url, clone_dir=target, refresh=refresh)
-    console.print(f"[green]Repository ready at:[/] {mgr.root_path}")
+@click.option("--target", "-t", default=None, help="Directory to clone into")
+def clone(url, target):
+    """Clone a Git repository for analysis."""
+    console.print(f"Cloned to {escape(str(RepoManager(root_path=url, clone_dir=target).root_path))}")
 
 
 @main.command()
-@click.option("--repo", "-r", default=".", help="Path to repository root or remote Git URL")
-@click.option("--incremental", "-i", is_flag=True, default=False, help="Perform incremental scan of changed files only")
-@click.option("--refresh", is_flag=True, default=False, help="Force refresh of cached remote repository")
-def scan(repo: str, incremental: bool, refresh: bool) -> None:
-    """Parses codebase and prints architecture and graph statistics."""
-    from codebase_doctor.repo_manager import RepoManager
-
-    if RepoManager._is_git_url(str(repo)):
-        console.print(f"[bold yellow]Preparing remote repository:[/] {repo}")
-    scan_mode = "Incremental" if incremental else "Full"
-    console.print(f"[bold cyan]{scan_mode} scanning codebase at:[/] {repo}")
-    doctor = CodebaseDoctor(repo_path=repo, console=console, refresh=refresh)
+@repo_option
+@click.option("--incremental", "-i", is_flag=True, help="Re-parse only files that changed since the last scan")
+def scan(repo, incremental):
+    """Index the repository and print graph statistics."""
+    doctor = _open(repo)
     stats = doctor.scan(incremental=incremental)
-
-    if stats.get("incremental"):
+    if stats["incremental"]:
         console.print(
-            f"[bold green]Incremental delta:[/] "
-            f"+{stats.get('added', 0)} added, "
-            f"~{stats.get('modified', 0)} modified, "
-            f"-{stats.get('deleted', 0)} deleted, "
-            f"{stats.get('unchanged', 0)} unchanged."
+            f"Re-parsed {stats['added'] + stats['modified']} files, "
+            f"dropped {stats['deleted']}, reused {stats['unchanged']}."
         )
+    elif incremental:
+        console.print("No saved index for this repository yet, so this was a full scan.")
 
-    table = Table(title="Codebase Architecture Overview")
-    table.add_column("Metric", style="cyan")
-    table.add_column("Value", style="bold green")
-
-    table.add_row("Total Files Indexed", str(stats["total_files"]))
-    table.add_row("Total Code Symbols (Classes/Functions)", str(stats["total_nodes"]))
-    table.add_row("Total Dependency Relationships", str(stats["total_edges"]))
-    table.add_row("Inter-file Dependencies", str(stats["total_file_dependencies"]))
-    table.add_row("Circular Import Cycles", str(stats["circular_dependencies_count"]))
-
+    table = Table(title="Repository")
+    table.add_column("")
+    table.add_column("", justify="right")
+    for label, key in [
+        ("Files", "total_files"),
+        ("Symbols", "total_nodes"),
+        ("Dependencies between symbols", "total_edges"),
+        ("Dependencies between files", "total_file_dependencies"),
+        ("Import cycle groups", "circular_dependencies_count"),
+    ]:
+        table.add_row(label, str(stats[key]))
+    for language, count in sorted(stats["languages"].items(), key=lambda x: -x[1]):
+        table.add_row(f"{language} files", str(count))
     console.print(table)
 
-    languages = stats.get("languages", {}) or doctor.repo_manager.get_languages()
-    if languages:
-        lang_table = Table(title="Polyglot Language Distribution")
-        lang_table.add_column("Language", style="magenta")
-        lang_table.add_column("Files", style="bold cyan")
-        lang_table.add_column("Share", style="green")
-        total_files = max(stats["total_files"], 1)
-        for lang_name, count in languages.items():
-            pct = f"{round(count / total_files * 100, 1)}%"
-            lang_table.add_row(lang_name, str(count), pct)
-        console.print(lang_table)
-
-    top_symbols = doctor.graph.get_top_symbols(limit=5, exclude_tests=True)
-    if top_symbols:
-        central_table = Table(title="Top 5 Critical Core Components (PageRank Centrality)")
-        central_table.add_column("Component", style="yellow")
-        central_table.add_column("Location", style="dim")
-        central_table.add_column("Centrality Score", style="bold white")
-        for sym, score in top_symbols:
-            central_table.add_row(sym.qualified_name, sym.file_path, f"{score:.4f}")
-        console.print(central_table)
+    ranked = sorted(
+        ((n, s) for n, s in doctor.graph.compute_pagerank().items() if n in doctor.graph.symbols_by_name),
+        key=lambda x: -x[1],
+    )
+    table = Table(title="Most depended-on symbols (PageRank)")
+    table.add_column("Symbol")
+    table.add_column("Score", justify="right")
+    for name, score in ranked[:5]:
+        table.add_row(escape(name), f"{score:.4f}")
+    console.print(table)
 
 
 @main.command()
 @click.argument("target")
-@click.option("--repo", "-r", default=".", help="Path to repository root or remote Git URL")
-@click.option("--run-tests/--no-tests", default=True, help="Automatically generate and run tests")
-@click.option("--export-md", default=None, help="Path to export Markdown report")
-@click.option("--export-html", default=None, help="Path to export HTML report")
-@click.option("--refresh", is_flag=True, default=False, help="Force refresh of cached remote repository")
-@click.option("--save-tests", is_flag=True, default=False, help="Save generated tests inside target repository tests/")
-@click.option("--output-dir", default=None, help="Explicit directory to write generated tests")
-def impact(
-    target: str,
-    repo: str,
-    run_tests: bool,
-    export_md: Optional[str],
-    export_html: Optional[str],
-    refresh: bool,
-    save_tests: bool,
-    output_dir: Optional[str],
-) -> None:
-    """Predicts blast radius, risk areas, and tests when modifying TARGET."""
-    doctor = CodebaseDoctor(repo_path=repo, console=console, refresh=refresh)
-    resolved_output_dir = Path(output_dir) if output_dir else None
-    report, execution = doctor.run_full_diagnosis(
-        target,
-        auto_run_tests=run_tests,
-        output_dir=resolved_output_dir,
-        save_to_repo=save_tests,
-    )
-
+@repo_option
+@click.option("--run-tests/--no-tests", default=True, help="Generate and run contract tests (Python targets)")
+@click.option("--llm-tests", is_flag=True, help="Also ask the configured LLM for behaviour tests")
+@click.option("--export-md", default=None, help="Write a Markdown report here")
+@click.option("--export-html", default=None, help="Write an HTML report here")
+def impact(target, repo, run_tests, llm_tests, export_md, export_html):
+    """Show what depends on TARGET (a file or symbol) and test its call sites."""
+    doctor = _open(repo)
+    doctor.scan(incremental=True)
+    if not doctor.impact_analyzer.knows(target):
+        raise click.ClickException(f"No file or symbol named '{target}' in {doctor.repo_root}")
+    report, execution = doctor.run_full_diagnosis(target, auto_run_tests=run_tests, use_llm_tests=llm_tests)
     if export_md:
-        md_path = Path(export_md)
-        md_path.parent.mkdir(parents=True, exist_ok=True)
-        md_content = doctor.reporter.generate_markdown(report, execution)
-        md_path.write_text(md_content, encoding="utf-8")
-        console.print(f"[green]Markdown report saved to:[/] {export_md}")
-
+        _save(export_md, doctor.reporter.generate_markdown(report, execution))
     if export_html:
         doctor.reporter.export_html(report, Path(export_html), execution)
-        console.print(f"[green]HTML report saved to:[/] {export_html}")
+        console.print(f"Saved {escape(export_html)}")
+    if execution and execution.failed:
+        raise SystemExit(1)
 
 
 @main.command()
 @click.argument("question")
-@click.option("--repo", "-r", default=".", help="Path to repository root or remote Git URL")
-@click.option(
-    "--provider",
-    default="auto",
-    help="LLM provider (auto, groq, gemini, openai, ollama, offline)",
-)
-@click.option("--model", default=None, help="Override model name for the selected provider")
-@click.option("--refresh", is_flag=True, default=False, help="Force refresh of cached remote repository")
-def ask(question: str, repo: str, provider: str, model: Optional[str], refresh: bool) -> None:
-    """Ask an architectural question using Graph-Augmented RAG."""
-    console.print(f"[bold cyan]Question:[/] {question}")
-    doctor = CodebaseDoctor(
-        repo_path=repo,
-        console=console,
-        provider=provider,
-        model_name=model,
-        refresh=refresh,
-    )
-    res = doctor.ask(question)
-
-    if res.get("used_fallback") and res.get("provider_error"):
-        console.print(
-            f"[yellow]Provider fallback active ({res['provider_error']}). "
-            "Showing offline structural analysis.[/yellow]"
-        )
-
-    console.print(f"[dim]Engine: {res.get('engine', type(doctor.llm).__name__)}[/dim]")
-    console.print(f"\n[bold green]Answer:[/bold green]\n{res['answer']}")
-    if res.get("retrieved_nodes"):
-        console.print(f"\n[dim]Retrieved graph nodes: {', '.join(res['retrieved_nodes'])}[/dim]")
-    if res.get("retrieved_files"):
-        console.print(f"[dim]Cited files: {', '.join(res['retrieved_files'])}[/dim]")
+@repo_option
+def ask(question, repo):
+    """Answer a question from the graph (and an LLM, if one is configured)."""
+    result = _open(repo).ask(question)
+    console.print(escape(result["answer"]))
+    if result["retrieved_nodes"]:
+        console.print(f"\n[dim]Based on: {escape(', '.join(result['retrieved_nodes']))}[/dim]")
 
 
 @main.command()
-@click.option("--repo", "-r", default=".", help="Path to repository root or remote Git URL")
-@click.option("--refresh", is_flag=True, default=False, help="Force refresh of cached remote repository")
-def risks(repo: str, refresh: bool) -> None:
-    """Scans codebase for security, business-logic, and static risks."""
-    doctor = CodebaseDoctor(repo_path=repo, console=console, refresh=refresh)
-    all_risks = doctor.get_all_risks()
-
-    if not all_risks:
-        console.print("[green]No high-severity security or logic risks detected.[/green]")
+@repo_option
+def risks(repo):
+    """Run the static risk checks on every file."""
+    doctor = _open(repo)
+    found = []
+    for path in doctor.repo_manager.get_source_files():
+        rel = doctor.repo_manager.get_relative_path(path)
+        found.extend(doctor.risk_analyzer.analyze_file(rel, doctor.repo_manager.read_file(str(path))))
+    if not found:
+        console.print("No findings.")
         return
-
-    table = Table(title=f"Detected Risks & Vulnerabilities ({len(all_risks)} issues)")
-    table.add_column("Severity", style="bold")
-    table.add_column("Category", style="cyan")
-    table.add_column("Title", style="white")
-    table.add_column("File:Line", style="dim")
-
-    for r in all_risks:
-        sev_color = "red" if r.severity.value in ("CRITICAL", "HIGH") else "yellow"
-        table.add_row(
-            f"[{sev_color}]{r.severity.value}[/{sev_color}]",
-            r.category.value,
-            r.title,
-            f"{r.file_path}:{r.line_number or '-'}",
-        )
-
+    table = Table(title=f"{len(found)} findings")
+    for column in ("Severity", "Category", "Finding", "Location"):
+        table.add_column(column)
+    order = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}
+    for r in sorted(found, key=lambda r: (order[r.severity.value], r.file_path, r.line_number or 0)):
+        colour = "red" if order[r.severity.value] < 2 else "yellow"
+        location = escape(f"{r.file_path}:{r.line_number or '-'}")
+        table.add_row(f"[{colour}]{r.severity.value}[/]", r.category.value, escape(r.title), location)
     console.print(table)
 
 
 @main.command()
-@click.option("--repo", "-r", default=".", help="Path to repository root or remote Git URL")
-@click.option("--base", "-b", default=None, help="Base Git ref or branch to diff against (e.g. main, HEAD~1)")
-@click.option("--run-tests/--no-tests", default=True, help="Automatically generate and run tests for impacted components")
-@click.option("--export-pr", default=None, help="Path to export GitHub PR comment markdown")
-@click.option("--export-html", default=None, help="Path to export HTML report")
-@click.option("--refresh", is_flag=True, default=False, help="Force refresh of cached remote repository")
-@click.option("--save-tests", is_flag=True, default=False, help="Save generated tests inside target repository tests/")
-@click.option("--output-dir", default=None, help="Explicit directory to write generated tests")
-def diff(
-    repo: str,
-    base: Optional[str],
-    run_tests: bool,
-    export_pr: Optional[str],
-    export_html: Optional[str],
-    refresh: bool,
-    save_tests: bool,
-    output_dir: Optional[str],
-) -> None:
-    """Inspects git changes (working tree or branch diff) and calculates changeset blast radius."""
-    doctor = CodebaseDoctor(repo_path=repo, console=console, refresh=refresh)
-
+@repo_option
+@click.option("--base", "-b", default=None, help="Git ref to compare against, e.g. main (default: uncommitted changes)")
+@click.option("--run-tests/--no-tests", default=True, help="Generate and run contract tests")
+@click.option("--whole-files", is_flag=True, help="Treat changed files as fully changed, not just the edited symbols")
+@click.option("--export-pr", default=None, help="Write a pull request comment (Markdown) here")
+@click.option("--export-html", default=None, help="Write an HTML report here")
+def diff(repo, base, run_tests, whole_files, export_pr, export_html):
+    """Show what a Git change can break. Exits 1 if a contract test fails."""
+    doctor = _open(repo)
     if not doctor.repo_manager.is_git_repo():
-        console.print(f"[bold red]Not a git repository:[/] {doctor.repo_root}")
-        return
-
-    desc = f"branch diff against '{base}'" if base else "uncommitted changes in working tree"
-    console.print(f"[bold cyan]Inspecting git changeset ({desc}) at:[/] {doctor.repo_root}")
-
-    resolved_output_dir = Path(output_dir) if output_dir else None
+        raise click.ClickException(f"Not a Git repository: {doctor.repo_root}")
     try:
-        report, execution = doctor.analyze_diff(
-            base_ref=base,
-            run_tests=run_tests,
-            output_dir=resolved_output_dir,
-            save_to_repo=save_tests,
-        )
-    except ValueError as e:
-        console.print(f"[bold red]Git reference error:[/] {e}")
-        return
+        report, execution = doctor.analyze_diff(base_ref=base, run_tests=run_tests, whole_files=whole_files)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
 
-    if not report.changed_files:
-        console.print(
-            f"[bold yellow]No changed files detected in git working tree or against '{base or 'HEAD'}'.[/]"
-        )
-        return
-
-    doctor.reporter.print_terminal_changeset_report(report, execution)
-
+    if report.changed_files:
+        doctor.reporter.print_terminal_changeset_report(report, execution)
+    else:
+        console.print(f"No source files changed against {escape(base or 'HEAD')}.")
     if export_pr:
-        pr_md = doctor.generate_pr_markdown(report, execution)
-        pr_path = Path(export_pr)
-        pr_path.parent.mkdir(parents=True, exist_ok=True)
-        pr_path.write_text(pr_md, encoding="utf-8")
-        console.print(f"[green]GitHub PR comment markdown saved to:[/] {export_pr}")
-
-    if export_html:
+        _save(export_pr, doctor.generate_pr_markdown(report, execution))
+    if export_html and report.changed_files:
         doctor.reporter.export_changeset_html(report, Path(export_html), execution)
-        console.print(f"[green]HTML report saved to:[/] {export_html}")
+        console.print(f"Saved {escape(export_html)}")
+    if execution and execution.failed:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

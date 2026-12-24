@@ -1,0 +1,81 @@
+name: Change impact
+
+on:
+  pull_request:
+
+permissions: {}
+
+concurrency:
+  group: impact-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  # Runs code from the pull request, so it only gets a read-only token.
+  analyse:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: pip install -e .
+      - name: Analyse the diff
+        id: diff
+        shell: bash
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          # Exits 1 when a contract test fails. Publish the report first, fail the job afterwards.
+          status=0
+          codebase-doctor diff --repo . --base "origin/$BASE_REF" --export-pr impact.md | tee impact.log || status=$?
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          if [ ! -f impact.md ]; then
+            # The diff itself failed.
+            { echo "No impact report was produced:"; echo '```text'; cat impact.log; echo '```'; } > impact.md
+          fi
+          cat impact.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: impact
+          path: impact.md
+          if-no-files-found: error
+      - name: Fail if a call site broke
+        if: steps.diff.outputs.status != '0'
+        run: exit 1
+
+  # Never checks out or runs pull request code. Skipped for forks, whose token cannot write.
+  comment:
+    needs: analyse
+    if: ${{ !cancelled() && github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: impact
+      - name: Create or update the comment
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          MARKER: "<!-- codebase-doctor-impact -->"
+        run: |
+          # GitHub rejects comments over 65536 characters.
+          { echo "$MARKER"; head -c 60000 impact.md | iconv -c -f utf-8 -t utf-8; } > comment.md
+          ids=$(gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments" \
+            --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith(env.MARKER))) | .id')
+          id=${ids%%$'\n'*}
+          if [ -n "$id" ]; then
+            gh api --method PATCH "repos/$REPO/issues/comments/$id" -F body=@comment.md --silent
+          else
+            gh api --method POST "repos/$REPO/issues/$PR_NUMBER/comments" -F body=@comment.md --silent
+          fi

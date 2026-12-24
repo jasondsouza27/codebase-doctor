@@ -1,133 +1,151 @@
-# Codebase Knowledge Graph
+# Codebase Doctor
 
-Static code knowledge graph, change impact analyzer, risk scanner, and Graph-RAG Q&A tool for local repositories and remote Git URLs.
+[![CI](https://github.com/jasondsouza27/codebase-doctor/actions/workflows/ci.yml/badge.svg)](https://github.com/jasondsouza27/codebase-doctor/actions/workflows/ci.yml)
 
-## Capabilities
+"If I change this function, what breaks?"
 
-- **Local & Remote Repository Ingestion:** Analyze local directories or remote GitHub/GitLab URLs, including `/tree/<branch>/<subpath>` directory scoping and `/blob/<branch>/<file>` file focus. Remote clones are shallow-cached under `~/.cache/codebase_doctor/repos` (configurable via `CODEBASE_DOCTOR_CACHE_DIR`) and updated on demand with `--refresh`.
-- **Polyglot Parsing:** Parses Python via `ast`; JavaScript, TypeScript/TSX, C/C++/Arduino, and Go via Tree-sitter (with regex fallbacks); and Java/Kotlin/Scala, Rust, SQL, Shell, and configuration files via regex scanners.
-- **Knowledge Graph & Reverse-BFS Impact Analysis:** Builds symbol-level and file-level directed graphs in NetworkX, computes PageRank centrality and circular import cycles, and traverses reverse caller/import edges (excluding `DEFINES` container edges) to calculate blast radius scores (`0`–`100`) and affected components.
-- **Graph-Augmented Q&A (`ask`):** Answers repository overview, targeted symbol, impact, and risk questions by combining repository metadata, README context, identifier-scored symbols, 2-hop graph callers/callees, and static risks. Works deterministically offline (`OfflineDoctorEngine`) or with Groq, Google Gemini, OpenAI, or local Ollama.
-- **Static Risk Scanning:** Detects common security, memory-safety, hardware/IoT, and business-logic patterns across supported languages.
-- **Ephemeral Verification Tests:** Generates `pytest` suites grounded in AST symbols and signatures into an isolated temporary directory by default (leaving the target repository clean unless `--save-tests` or `--output-dir` is specified), executes them in a subprocess, and exports terminal, Markdown, HTML, or GitHub PR comment reports.
-- **CLI & Web Dashboard:** Full Click CLI (`codebase_doctor.cli` / `codebase-doctor`) and a 6-tab Streamlit interface (`app.py`).
+Codebase Doctor parses a repository into a dependency graph, follows it backwards
+from the code you changed, and shows what depends on it. For Python it also
+writes tests that replay every call it found against the new signature, so a
+renamed parameter fails in the pull request instead of in production.
 
-## Installation
+![Impact of changing payment_service.py](docs/dashboard.png)
 
-Requires Python 3.9+ and `git` on `PATH` for remote repository cloning and diff analysis.
+## Example
 
-```bash
-pip install -r requirements.txt
+Rename the `amount` parameter of `convert_currency` in the demo repo, then:
+
+```
+$ codebase-doctor diff        # output shortened
+
+Changed: payment_service.py, PaymentService.convert_currency
+Blast radius: 33.3% of other non-test files
+
+ ├── InvoiceService (invoice_service.py)
+ └── OrderService (order_service.py), depth 2
+
+Generated tests: 3 of 4 passed, 1 failed
+FAIL  invoice_service.py:25 calls PaymentService.convert_currency(amount=..., from_curr=..., to_curr=...):
+      call no longer matches signature (self, value: float, from_curr: str, to_curr: str) -> float
 ```
 
-To install the package and the `codebase-doctor` console script in editable mode:
+Only `convert_currency` was edited, so only its callers are listed, not
+everything that uses the file. The command exits with 1, which fails the CI job.
+
+## Does it work?
+
+I measured it on real libraries instead of trusting the demo.
+
+**Call graph.** [benchmarks/callgraph.py](benchmarks/callgraph.py) runs each library's own tests
+under a tracer, records which function really called which, and compares that
+with the graph.
+
+The resolver was written while looking at its mistakes on five packages, so the honest
+numbers are the two it had never seen (sympy and referencing):
+
+| | Observed calls | Calls by name found | Links that are correct | Same, matching by name only |
+| --- | ---: | ---: | ---: | ---: |
+| Never seen: sympy, referencing | 13,976 | 55% | 64% | 7% |
+| Developed on: networkx, joblib, jsonschema, mpmath, pyflakes | 5,838 | 68% | 86% | 63% |
+
+- "Calls by name" leaves out operators, `len()`, iteration and other methods Python calls
+  implicitly. Counting those too, recall is 37% and 50%.
+- "Matching by name only" links a call to every function with that name, like a text search.
+- "Correct" is strict: when a call may reach several overrides, those the tests didn't happen to
+  run count as wrong.
+
+Per package results are in [benchmarks/README.md](benchmarks/README.md). A full scan of sympy (1,532 files,
+750,000 lines) took about 90 seconds on a laptop with other work running; later scans re-parse only changed files.
+
+**Generated tests.** [benchmarks/mutation.py](benchmarks/mutation.py) makes one signature change at a
+time to functions that other files call, and checks whether the generated tests notice.
+
+Across networkx, joblib, jsonschema, mpmath and pyflakes they caught **81 of 101 breaking
+changes** (80%) and raised **no false alarms on 72 harmless ones**. Renamed functions were always
+caught (27 of 27) and new required parameters least often (14 of 30), because many of those functions
+are only called through tables or variables. Target functions came from the traced runs, not from the tool
+itself, but these are the packages it was developed on, so expect somewhat less elsewhere.
+
+## Install
 
 ```bash
-pip install -e .
+git clone https://github.com/jasondsouza27/codebase-doctor.git
+cd codebase-doctor
+pip install -e ".[dashboard]"
 ```
 
-### Optional LLM Configuration
+Python 3.10 or newer, and `git` for `diff` and remote repositories.
 
-`ask` runs deterministically without any API keys using `--provider offline` (or `--provider auto` when no keys or local Ollama server are present). To enable cloud or local LLM synthesis, configure any of the following in `.env` or your environment:
-
-- `GROQ_API_KEY` (Groq)
-- `GEMINI_API_KEY` or `GOOGLE_API_KEY` (Google Gemini)
-- `OPENAI_API_KEY` (OpenAI)
-- Local Ollama running at `http://127.0.0.1:11434`
-
-## CLI Usage
-
-Commands can be invoked with `python -m codebase_doctor.cli` (or `codebase-doctor` if installed).
-
-### Clone a Remote Repository
+## Use
 
 ```bash
-python -m codebase_doctor.cli clone https://github.com/pallets/markupsafe
-python -m codebase_doctor.cli clone https://github.com/pallets/markupsafe --target ./tmp_markupsafe --refresh
+codebase-doctor impact payment_service.py --repo demo_repo   # a file or a symbol
+codebase-doctor diff --base main                             # everything on this branch
+codebase-doctor ask "what calls process_payment?" --repo demo_repo
+codebase-doctor risks --repo demo_repo                       # static checks
+codebase-doctor scan --repo https://github.com/owner/name    # graph statistics
+streamlit run app.py                                         # dashboard
 ```
 
-### Scan Architecture & Centrality
+`impact` and `diff` import the analysed project to run the generated tests. Use
+`--no-tests` on code you don't trust.
+
+**In CI:** [impact-comment.yml](.github/workflows/impact-comment.yml) runs `diff` on each pull request and
+keeps one comment up to date with the affected files, the broken call sites and
+what to check. The job that runs the pull request's code has a read-only token.
+
+## How it works
+
+```
+source files ──> parsers ──> linker ──> graph ──> impact ──> tests, report, PR comment
+                    │                     │
+                 disk index           ask (graph + optional LLM)
+```
+
+1. **Parse.** One visitor per language: `ast` for Python, Tree-sitter for
+   JavaScript/TypeScript, C/C++/Arduino and Go, simple pattern matching for Java, Rust, SQL,
+   shell and config files. Results are cached by content hash, so later runs only
+   re-parse files that changed.
+2. **Link** ([python_linker.py](codebase_doctor/python_linker.py)). Resolves what one file can't: names
+   re-exported by a package, inherited methods, `super()`, attributes and variables holding
+   instances, and overrides (a call to `Shape.area` may run `Square.area`). If the type of `x` is
+   unknown, `x.save()` is linked only when a single class hierarchy defines `save`.
+   Otherwise it is left out, not guessed.
+3. **Find the impact.** A diff is mapped to the functions whose lines changed. A
+   breadth-first search then runs backwards over calls, inheritance and references.
+   Imports count for one step only: importing a file that imports the change isn't
+   a dependency on it.
+4. **Check.** For each call into the changed code, a generated pytest test binds the recorded
+   arguments to the current signature with `inspect.Signature.bind`.
+
+**Ask** picks the symbols a question is about and collects their callers, callees, source
+and findings from the graph. With an LLM key set, that context goes to the
+model. Without one you get the facts directly.
+
+## Limits
+
+- Static analysis can't see calls made through `getattr`, dispatch tables or
+  callbacks passed around as values. That's most of the missing recall above, so treat
+  the list as "at least these".
+- Contract tests catch signature changes, not changes in behaviour. `--llm-tests`
+  asks an LLM for behaviour tests, which need review.
+- Test generation is Python only. JavaScript resolution doesn't track the types of
+  variables. Java, Rust, SQL and shell have imports and definitions, but not calls.
+- The risk checks are pattern rules meant to prompt a review. Expect false positives.
+
+## LLM setup (optional)
+
+Only `ask` and `--llm-tests` use a model. The first key found is used:
+`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GROQ_API_KEY` or `GEMINI_API_KEY`. The
+dashboard can also use a local Ollama server. `CODEBASE_DOCTOR_MODEL` overrides the model.
+
+## Development
 
 ```bash
-# Full scan on a local directory or remote URL
-python -m codebase_doctor.cli scan --repo demo_repo
-python -m codebase_doctor.cli scan --repo https://github.com/pallets/markupsafe/tree/main
-
-# Incremental rescan (or force-refresh a cached remote clone)
-python -m codebase_doctor.cli scan --repo demo_repo --incremental
-python -m codebase_doctor.cli scan --repo https://github.com/pallets/markupsafe --refresh
+pip install -e ".[dev]"
+python -m pytest
+python benchmarks/callgraph.py     # needs Python 3.12+ and the libraries it measures
 ```
 
-### Ask Architectural Questions (Graph-RAG)
-
-```bash
-# Deterministic offline analysis
-python -m codebase_doctor.cli ask "What does this repository do?" --repo https://github.com/pallets/markupsafe --provider offline
-
-# Branch/subpath URL or specific symbol question
-python -m codebase_doctor.cli ask "How does escape work?" --repo https://github.com/pallets/markupsafe/tree/main --provider offline
-
-# Select a specific LLM provider and model
-python -m codebase_doctor.cli ask "What depends on PaymentService?" --repo demo_repo --provider groq --model llama-3.3-70b-versatile
-```
-
-Supported `--provider` values: `auto`, `groq`, `gemini`, `openai`, `ollama`, `offline`.
-
-### Analyze Change Blast Radius & Run Tests
-
-```bash
-# Analyze a file or symbol and run generated tests in an ephemeral temp directory
-python -m codebase_doctor.cli impact payment_service.py --repo demo_repo
-
-# Skip test execution or export reports
-python -m codebase_doctor.cli impact payment_service.py --repo demo_repo --no-tests
-python -m codebase_doctor.cli impact payment_service.py --repo demo_repo --export-md report.md --export-html report.html
-
-# Save generated tests into the repository's tests/ directory or a custom directory
-python -m codebase_doctor.cli impact payment_service.py --repo demo_repo --save-tests
-python -m codebase_doctor.cli impact payment_service.py --repo demo_repo --output-dir ./generated_tests
-```
-
-### Inspect Git Diff Impact
-
-```bash
-# Uncommitted changes (falling back to HEAD~1 if working tree is clean)
-python -m codebase_doctor.cli diff --repo .
-
-# Diff against a base branch or ref, and export PR markdown / HTML
-python -m codebase_doctor.cli diff --repo . --base main --no-tests --export-pr pr_impact.md --export-html diff_report.html
-```
-
-Supports `--refresh`, `--save-tests`, and `--output-dir` as well.
-
-### Audit Static Risks
-
-```bash
-python -m codebase_doctor.cli risks --repo demo_repo
-```
-
-## Streamlit Web Dashboard
-
-Launch the interactive dashboard:
-
-```bash
-streamlit run app.py
-```
-
-The dashboard provides six tabs:
-1. **Ask Repository:** Multi-turn Graph-RAG chat with retrieved node/file citations, context inspector, and provider selector.
-2. **Architecture & Graph:** Repository metrics, language distribution, PageRank ranking, and an interactive architecture graph.
-3. **Change Impact & Tests:** Per-file blast radius scoring, interactive impact graph, risk flags, and on-demand ephemeral (or opt-in saved) `pytest` execution.
-4. **Git Diff Review:** Working tree diff, base-ref diff, or simulated multi-file changeset impact analysis.
-5. **Risk Audit:** Filterable table of detected security, logic, concurrency, memory-safety, and hardware/IoT risks.
-6. **Export Reports:** Downloadable Markdown and HTML impact/changeset reports.
-
-## Running Tests
-
-```bash
-python -m pytest tests -v
-```
-
-## Documentation
-
-- [ARCHITECTURE.md](ARCHITECTURE.md): Module-by-module design, graph model, blast radius scoring, parser pipeline, and Graph-RAG retrieval details.
+`demo_repo/` is a small made-up service with deliberate defects, used by the tests and
+the examples. MIT licensed.

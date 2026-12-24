@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "codebase-doctor"
+version = "0.2.0"
+description = "Dependency graph, change impact analysis, call-site contract tests and static risk checks for a code repository."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = [
+    "networkx>=3.0",
+    "rich>=13.0",
+    "click>=8.0",
+    "pytest>=8.0",
+    "httpx>=0.25.0",
+    "tree-sitter>=0.22.0",
+    "tree-sitter-javascript>=0.21.0",
+    "tree-sitter-typescript>=0.21.0",
+    "tree-sitter-cpp>=0.21.0",
+    "tree-sitter-go>=0.21.0",
+]
+
+[project.optional-dependencies]
+dashboard = ["streamlit>=1.30.0"]
+dotenv = ["python-dotenv>=1.0"]
+dev = ["pyflakes>=3.0"]
+
+[project.scripts]
+codebase-doctor = "codebase_doctor.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["codebase_doctor*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
