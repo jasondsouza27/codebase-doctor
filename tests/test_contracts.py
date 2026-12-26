@@ -512,3 +512,34 @@ def test_broken_import_is_tried_once(tmp_path):
         encoding="utf-8")
     assert len(failures()) == 11  # every check says so
     assert (repo / "log").read_text() == "x"
+
+
+def test_class_that_understates_its_signature_is_not_reported(tmp_path):
+    lib = """
+        import inspect
+
+        class Meta(type):
+            @property
+            def __signature__(cls):
+                return inspect.Signature([inspect.Parameter("arg", inspect.Parameter.POSITIONAL_ONLY)])
+
+        class Cos(metaclass=Meta):
+            def __new__(cls, *args, **options): return object.__new__(cls)
+
+        def plain(x): return x
+    """
+    repo, path, failures = _generate(tmp_path, {
+        "lib.py": lib, "app.py": "from lib import Cos\ndef go(): return Cos(1, evaluate=False)\n",
+    }, "lib.py")
+    assert failures() == set()
+
+
+def test_module_that_already_fails_on_import_is_not_reported(tmp_path):
+    repo, path, failures = _generate(tmp_path, {
+        "lib.py": "def f(x): return x\nLIMIT = 3\n",
+        "script.py": "from lib import f, LIMIT\nraise RuntimeError('needs a server')\n",
+        "user.py": "from lib import f, LIMIT\ndef go(): return f(LIMIT)\n",
+    }, "lib.py")
+    assert failures() == set()
+    (repo / "lib.py").write_text("def f(x): return x\n", encoding="utf-8")  # LIMIT is gone: both notice
+    assert failures() == {"test_import_script", "test_import_user"}

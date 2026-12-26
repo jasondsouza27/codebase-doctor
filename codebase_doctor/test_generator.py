@@ -90,10 +90,15 @@ def _missing_dependency(exc):
 
 
 def _import_dependent(name):
-    """Import a module that uses the target."""
+    """Import a module that uses the target. Only a name it can no longer find counts as broken by the target."""
     if TARGET_MODULE in _failed:
         pytest.fail(f"{{TARGET_MODULE}} can't be imported: {{_failed[TARGET_MODULE]}}")
-    _import(name)
+    try:
+        _import(name)
+    except (ImportError, AttributeError, NameError, SyntaxError):
+        raise
+    except (Exception, SystemExit) as exc:
+        pytest.skip(f"fails on import for another reason: {{type(exc).__name__}}: {{exc}}")
 
 
 def _still_defined(module, name):
@@ -104,6 +109,21 @@ def _still_defined(module, name):
         return False
     kinds = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
     return any(isinstance(n, kinds) and n.name == name for n in ast.walk(tree))
+
+
+def _constructor_accepts(cls, n_positional, keywords):
+    """For a class that sets its own __signature__: whether the code that really runs takes the call."""
+    if not any("__signature__" in vars(c) for c in (*type(cls).__mro__, *cls.__mro__)):
+        return False
+    for base in cls.__mro__[:-1]:
+        for name in ("__new__", "__init__"):
+            if name in vars(base):
+                try:
+                    inspect.signature(getattr(base, name)).bind(cls, *[None] * n_positional, **dict.fromkeys(keywords))
+                    return True
+                except (TypeError, ValueError):
+                    return False
+    return False
 
 
 def _check_call(module, owner, name, n_positional, keywords, parameters, named_keywords, where):
@@ -140,6 +160,8 @@ def _check_call(module, owner, name, n_positional, keywords, parameters, named_k
     try:
         sig.bind(*[None] * (n_positional + implicit), **{{k: None for k in keywords}})
     except TypeError as exc:
+        if isinstance(callee, type) and _constructor_accepts(callee, n_positional, keywords):
+            pytest.skip(f"{{where}}: the class declares signature {{sig}}, but its constructor takes more")
         pytest.fail(f"{{where}}: call no longer matches signature {{sig}}: {{exc}}")
     # The call still fits, but do its positional arguments still mean the same thing?
     positional = (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
