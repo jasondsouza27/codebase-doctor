@@ -10,10 +10,12 @@ which reads the `kind` and `recv` metadata on each edge:
   member   attribute `path[-1]` reached from a value of type `recv`
   super    attribute `path[-1]` looked up after class `recv` in its MRO
   unknown  method `path[-1]` on a value whose type isn't known
+  value    a call to whatever the variable holds
 
 A type reference is `[dotted name, exact]`. It may name a class, or a function
 whose return annotation gives the type. `exact` is False when a subclass
-instance is possible (annotations, self).
+instance is possible (annotations, self). `value` is where the called value is
+held, see python_flow.
 """
 
 import ast
@@ -22,6 +24,7 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Set, Tuple
 
 from codebase_doctor.models import DependencyEdge, EdgeType, Symbol, SymbolType
+from codebase_doctor.python_flow import FlowRecorder
 
 TypeRef = List  # [dotted name, exact]
 
@@ -53,7 +56,7 @@ class Body:
     returned: List[ast.expr] = field(default_factory=list)
 
 
-class PythonVisitor(ast.NodeVisitor):
+class PythonVisitor(FlowRecorder, ast.NodeVisitor):
     def __init__(self, mod_name: str, rel_path: str, source_code: str, tree: Optional[ast.Module] = None):
         self.mod_name = mod_name
         self.rel_path = rel_path
@@ -62,6 +65,7 @@ class PythonVisitor(ast.NodeVisitor):
         self.edges: List[DependencyEdge] = []
         self.imports: Dict[str, str] = {}
         self._emitted: Set[Tuple] = set()
+        self._init_flows()
 
         tree = tree if tree is not None else ast.parse(source_code)
         self._decisions = _count_decisions(tree)
@@ -86,8 +90,12 @@ class PythonVisitor(ast.NodeVisitor):
                 language="python",
             )
         )
-        # For other files: module-level instances (`db = Database()`) and what `import *` gives them.
-        self._edge(mod_name, EdgeType.DEFINES, 1, attr_types=self.scopes[0].types, exported=_dunder_all(tree))
+        # For other files: module-level instances (`db = Database()`), what `import *` gives them,
+        # and how values move through this one (filled in while visiting).
+        self._edge(
+            mod_name, EdgeType.DEFINES, 1,
+            attr_types=self.scopes[0].types, exported=_dunder_all(tree), flows=self.flows,
+        )
 
     # ------------------------------------------------------------------ helpers
 
@@ -342,10 +350,14 @@ class PythonVisitor(ast.NodeVisitor):
         outer = [*node.decorator_list, *args.defaults, *filter(None, args.kw_defaults)]
         outer += [a.annotation for a in [*args.posonlyargs, *args.args, *args.kwonlyargs] if a.annotation]
         outer += [node.returns] if node.returns else []
+        cls = self._enclosing_class() if is_method else None
+        defaults = self._defaults(node)
+        self._record_decorators(node, name)
         self.scopes.append(Scope(name, "function"))
         for expr in outer:
             self.visit(expr)
         self.scopes[-1] = scope
+        self._record_function(node, name, cls and cls.name, defaults)
         for child in node.body:
             self.visit(child)
         self.scopes.pop()
@@ -353,6 +365,7 @@ class PythonVisitor(ast.NodeVisitor):
     # --------------------------------------------------------------- references
 
     def visit_Call(self, node: ast.Call) -> None:
+        self._place(node)
         self._reference(node.func, is_call=True)
         for child in [*node.args, *node.keywords]:
             self.visit(child)
@@ -387,6 +400,8 @@ class PythonVisitor(ast.NodeVisitor):
                     self._emit("dotted", expr, is_call, target=target)
                 elif path and is_call:
                     self._emit("unknown", expr, is_call, path=path)
+                elif is_call and self._place(expr):
+                    self._emit("value", expr, is_call, target=self._place(expr))
             return
 
         if path and isinstance(base, ast.Call) and _dotted(base.func) == "super":
@@ -399,6 +414,8 @@ class PythonVisitor(ast.NodeVisitor):
             self._emit("member", expr, is_call, recv=type_ref, path=path)
         elif path and is_call:
             self._emit("unknown", expr, is_call, path=path)
+        elif is_call and self._place(expr):
+            self._emit("value", expr, is_call, target=self._place(expr))  # TABLE[key](...)
         self.visit(base)
 
     def _emit(self, kind: str, expr: ast.AST, is_call: bool, target: str = "", **metadata) -> None:
@@ -408,7 +425,10 @@ class PythonVisitor(ast.NodeVisitor):
         edge_type = EdgeType.REFERENCES
         if is_call:
             edge_type = EdgeType.INSTANTIATES if last[:1].isupper() else EdgeType.CALLS
-        key = (self.scope.name, kind, target, is_call)
+            place = self._place(expr)
+            if place and place != f"@{target}":
+                metadata["value"] = place
+        key = (self.scope.name, kind, target, is_call, metadata.get("value"))
         if key not in self._emitted:
             self._emitted.add(key)
             self._edge(target, edge_type, expr.lineno, kind=kind, raw_call=_dotted(expr) or last, **metadata)

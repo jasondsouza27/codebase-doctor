@@ -7,6 +7,7 @@ import streamlit as st
 
 from codebase_doctor.doctor import CodebaseDoctor
 from codebase_doctor.llm_provider import get_llm_provider
+from codebase_doctor.repo_manager import RepoManager
 from codebase_doctor.reporter import (
     NO_RISKS, NO_TESTS, change_scope, dependents_tree, findings, md_code, md_text, outcome_rows, outcome_summary,
 )
@@ -97,6 +98,12 @@ def show_report(report, execution) -> None:
             st.markdown("\n".join(f"- {md_code(t)}" for t in report.suggested_tests))
 
 
+def run_tests_checkbox(tab: str) -> bool:
+    """Off for a repository opened from a URL. The key names the repository, so a tick isn't kept for the next one."""
+    return st.checkbox(RUN_TESTS, value=repo.remote_url is None, help=RUN_TESTS_HELP,
+                       key=f"{tab}_run_tests:{doctor.repo_root}")
+
+
 def with_language(rel_path: str) -> str:
     return f"{rel_path}  [{repo.detect_language(rel_path)}]"
 
@@ -104,7 +111,11 @@ def with_language(rel_path: str) -> str:
 # ------------------------------------------------------------------------- sidebar
 
 st.sidebar.title("Codebase Doctor")
-repo_choice = st.sidebar.text_input("Repository path or Git URL", value="demo_repo")
+repo_choice = st.sidebar.text_input(
+    "Repository path or Git URL", value="demo_repo",
+    help="The URL of a branch or folder (.../tree/main/src) limits the analysis to it. "
+         "The URL of a file (.../blob/main/app.py) selects that file.",
+).strip()
 provider, default_model, key_env = PROVIDERS[st.sidebar.selectbox(
     "LLM for the Ask tab", options=list(PROVIDERS),
     help="Only the Ask tab uses an LLM. Scanning, impact analysis and test generation do not.",
@@ -152,17 +163,27 @@ if rebuild.button("Full rebuild", help="Discard the graph and parse every file a
     load_doctor.clear()
     st.session_state.pop("repo_root", None)
     st.rerun()
+if repo.is_cloned and st.sidebar.button("Fetch latest", help="Update the cached clone of this URL."):
+    try:
+        with st.spinner("Fetching..."):
+            RepoManager(repo_choice, refresh=True)
+    except Exception as exc:
+        st.sidebar.error(md_text(exc))
+    else:
+        load_doctor.clear()
+        st.session_state.pop("repo_root", None)
+        st.rerun()
 
 stats = doctor.graph.get_stats()
 source_files = [repo.get_relative_path(f) for f in repo.get_source_files(exclude_tests=True)]
+if repo.focus_file in doctor.file_hashes and repo.focus_file not in source_files:
+    source_files.append(repo.focus_file)  # the URL named a test file
 imported_by = doctor.graph.file_level_graph.in_degree
 most_used = sorted(source_files, key=lambda f: -(imported_by(f) if f in doctor.graph.file_level_graph else 0))
-# Running a repository's code is opt-in when it was cloned from a URL.
-trusted = repo.remote_url is None
 
 st.title("Codebase Doctor")
-st.caption(f"{md_code(doctor.repo_root.name)}: {stats['total_files']} files, {stats['total_nodes']} symbols, "
-           f"{stats['total_edges']} dependencies")
+st.caption(f"{md_code(repo.remote_url or doctor.repo_root.name)}: {stats['total_files']} files, "
+           f"{stats['total_nodes']} symbols, {stats['total_edges']} dependencies")
 
 impact_tab, diff_tab, ask_tab, risks_tab, architecture_tab, export_tab = st.tabs(
     ["Impact", "Diff", "Ask", "Risks", "Architecture", "Export"]
@@ -173,9 +194,9 @@ with impact_tab:
     language_col, file_col = st.columns([1, 3])
     language = language_col.selectbox("Language", ["All", *sorted(repo.get_languages())])
     choices = [f for f in source_files if language in ("All", repo.detect_language(f))]
-    first = next((choices.index(f) for f in most_used if f in choices), 0)
+    first = next((choices.index(f) for f in (repo.focus_file, *most_used) if f in choices), 0)
     target = file_col.selectbox("File to change", choices, index=first, format_func=with_language)
-    run_tests = st.checkbox(RUN_TESTS, value=trusted, help=RUN_TESTS_HELP)
+    run_tests = run_tests_checkbox("impact")
 
     if st.button("Analyze impact", type="primary", disabled=target is None, key="impact_button"):
         with st.spinner("Analyzing..."):
@@ -202,7 +223,7 @@ with diff_tab:
         source = CHOSEN
     base_ref = st.text_input("Branch or commit", value="main") if source == BASE_REF else None
     chosen = st.multiselect("Changed files", source_files, default=most_used[:2]) if source == CHOSEN else None
-    run_diff_tests = st.checkbox(RUN_TESTS, value=trusted, help=RUN_TESTS_HELP, key="diff_run_tests")
+    run_diff_tests = run_tests_checkbox("diff")
 
     if st.button("Analyze changes", type="primary", key="diff_button"):
         with st.spinner("Analyzing..."):
@@ -295,7 +316,7 @@ with export_tab:
     st.caption("Save an impact report for one file.")
     export_target = st.selectbox("File", source_files, index=source_files.index(most_used[0]) if most_used else 0,
                                  format_func=with_language, key="export_file")
-    run_export_tests = st.checkbox(RUN_TESTS, value=trusted, help=RUN_TESTS_HELP, key="export_run_tests")
+    run_export_tests = run_tests_checkbox("export")
     if st.button("Create report", type="primary", disabled=export_target is None, key="export_button"):
         with st.spinner("Analyzing..."):
             report = doctor.analyze_change(export_target)

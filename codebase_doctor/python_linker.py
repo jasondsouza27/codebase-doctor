@@ -18,6 +18,7 @@ from collections import defaultdict
 from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 from codebase_doctor.models import DependencyEdge, EdgeType, Symbol, SymbolType, is_test_path
+from codebase_doctor.python_flow import ValueFlow
 
 COMMON_METHODS = {
     name
@@ -41,6 +42,7 @@ class PythonLinker:
         self.methods_by_name: Dict[str, List[str]] = defaultdict(list)
         self._resolved: Dict[str, Optional[str]] = {}
         self._mro: Dict[str, List[str]] = {}
+        self._below: Dict[str, List[str]] = {}
 
         for q, s in symbols.items():
             if s.language != "python":
@@ -49,10 +51,11 @@ class PythonLinker:
                 parts = q.split(".")
                 for i in range(len(parts)):
                     self.modules_by_suffix[".".join(parts[i:])].append(q)
-            elif s.symbol_type in FUNCTION_TYPES and self._is_class(q.rpartition(".")[0]):
+            elif s.symbol_type in FUNCTION_TYPES and self.is_class(q.rpartition(".")[0]):
                 self.methods_by_name[s.name].append(q)
 
         inherits = []
+        flows: Dict[str, List[list]] = {}
         for e in edges:
             if e.edge_type == EdgeType.IMPORTS:
                 if e.metadata.get("imported_name") == "*":
@@ -60,6 +63,8 @@ class PythonLinker:
                 elif "imported_name" in e.metadata:
                     self.exports[e.source][e.metadata["alias"]] = e.target
             elif e.edge_type == EdgeType.DEFINES:
+                if e.metadata.get("flows"):
+                    flows[e.target] = e.metadata["flows"]
                 if e.metadata.get("attr_types"):
                     self.attr_types[e.target] = e.metadata["attr_types"]
                 if e.metadata.get("exported") is not None:
@@ -72,30 +77,41 @@ class PythonLinker:
         self.protocols = {e.source for e in inherits if e.target.rsplit(".", 1)[-1] == "Protocol"}
         for e in inherits:
             base = self.resolve(e.target)
-            if base and self._is_class(base) and base != e.source:
+            if base and self.is_class(base) and base != e.source:
                 self.bases[e.source].append(base)
                 self.subclasses[base].add(e.source)
+        self.flow = ValueFlow(self, flows)
 
     def targets(self, edge: DependencyEdge) -> List[Tuple[str, EdgeType]]:
         """Symbols an edge points at. Empty if it leaves the repository or can't be resolved."""
-        meta, kind = edge.metadata, edge.metadata.get("kind")
-        found: List[str] = []
         if edge.edge_type == EdgeType.DEFINES:
             return [(edge.target, edge.edge_type)] if edge.target != edge.source else []
-        if kind == "dotted":
-            found = self._dotted(edge)
-        elif kind == "super":
-            method = self._lookup(meta["recv"][0], meta["path"][-1], skip_own=True) if len(meta["path"]) == 1 else None
-            found = [method] if method else []
-        elif kind == "member":
-            found = self._member(meta["recv"], meta["path"])
-            if found is None and edge.edge_type != EdgeType.REFERENCES:
-                found = self._by_unique_name(meta["path"][-1], edge.source)
-        elif kind == "unknown":
-            found = self._by_unique_name(meta["path"][-1], edge.source)
+        found = self.certain_targets(edge) or self._possible_targets(edge)
         if not self._is_test(edge.source):
-            found = [q for q in found or () if not self._is_test(q)]
-        return [(q, self._edge_type(edge.edge_type, q)) for q in found or () if q != edge.source]
+            found = [q for q in found if not self._is_test(q)]
+        return [(q, self._edge_type(edge.edge_type, q)) for q in found if q != edge.source]
+
+    def certain_targets(self, edge: DependencyEdge) -> List[str]:
+        """What the names and types in the code say. For a method, first the one found and then its overrides."""
+        meta, kind = edge.metadata, edge.metadata.get("kind")
+        if kind == "dotted":
+            return self._dotted(edge)
+        if kind == "super" and len(meta["path"]) == 1:
+            method = self.lookup(meta["recv"][0], meta["path"][0], skip_own=True)
+            return [method] if method else []
+        if kind == "member":
+            return self._member(meta["recv"], meta["path"]) or []
+        return []
+
+    def _possible_targets(self, edge: DependencyEdge) -> List[str]:
+        """What a call through a variable, or on a value of unknown type, can reach."""
+        meta = edge.metadata
+        if edge.edge_type in (EdgeType.REFERENCES, EdgeType.IMPORTS, EdgeType.INHERITS):
+            return []
+        found = self.flow.callees(meta.get("value") or f"@{edge.target}")
+        if not found and meta.get("kind") in ("unknown", "member"):
+            found = self._by_unique_name(meta["path"][-1], edge.source)
+        return found
 
     def _is_test(self, q: str) -> bool:
         s = self.symbols.get(q)
@@ -107,11 +123,11 @@ class PythonLinker:
         if declared == EdgeType.REFERENCES:
             decorators = {d.rsplit(".", 1)[-1] for d in self.symbols[target].decorators}
             return EdgeType.CALLS if decorators & PROPERTY_DECORATORS else EdgeType.REFERENCES
-        return EdgeType.INSTANTIATES if self._is_class(target) else EdgeType.CALLS
+        return EdgeType.INSTANTIATES if self.is_class(target) else EdgeType.CALLS
 
     # -------------------------------------------------------------------- names
 
-    def _is_class(self, q: str) -> bool:
+    def is_class(self, q: str) -> bool:
         s = self.symbols.get(q)
         return s is not None and s.symbol_type == SymbolType.CLASS
 
@@ -168,11 +184,22 @@ class PythonLinker:
             if base is None:
                 return None
             for attr in tail:  # Class.method, module.sub
-                base = self._lookup(base, attr) if self._is_class(base) else self.resolve(f"{base}.{attr}", hops + 1)
+                base = self.lookup(base, attr) if self.is_class(base) else self.resolve(f"{base}.{attr}", hops + 1)
                 if base is None:
                     return None
             return base
         return None
+
+    def variable(self, dotted: str, _hops: int = 0) -> Optional[str]:
+        """The place (see python_flow) of the module-level variable a dotted name means, if its module is known."""
+        owner, _, name = dotted.rpartition(".")
+        module = self._module(owner) if owner else None
+        if module is None or _hops > MAX_REEXPORT_HOPS:
+            return None
+        target = self.exports.get(module, {}).get(name)
+        if target and target != dotted:
+            return self.variable(target, _hops + 1)
+        return f"{module}:{name}"
 
     def _reexported(self, module: str, name: str, hops: int = 0) -> Optional[str]:
         """What `name` means in `module` if the module imported it from elsewhere."""
@@ -209,20 +236,23 @@ class PythonLinker:
             self._mro[cls] = order
         return self._mro[cls]
 
-    def _lookup(self, cls: str, attr: str, skip_own: bool = False) -> Optional[str]:
+    def lookup(self, cls: str, attr: str, skip_own: bool = False) -> Optional[str]:
         order = self.mro(cls)[1 if skip_own else 0:]
         return next((f"{c}.{attr}" for c in order if f"{c}.{attr}" in self.symbols), None)
 
-    def _overrides(self, cls: str, attr: str) -> List[str]:
-        found, seen, queue = [], {cls}, list(self.subclasses.get(cls, ()))
-        while queue:
-            c = queue.pop()
-            if c not in seen:
-                seen.add(c)
-                queue.extend(self.subclasses.get(c, ()))
-                if f"{c}.{attr}" in self.symbols:
-                    found.append(f"{c}.{attr}")
-        return sorted(found)
+    def all_subclasses(self, cls: str) -> List[str]:
+        if cls not in self._below:
+            seen, queue = {cls}, list(self.subclasses.get(cls, ()))
+            while queue:
+                c = queue.pop()
+                if c not in seen:
+                    seen.add(c)
+                    queue.extend(self.subclasses.get(c, ()))
+            self._below[cls] = sorted(seen - {cls})
+        return self._below[cls]
+
+    def overrides(self, cls: str, attr: str) -> List[str]:
+        return [f"{c}.{attr}" for c in self.all_subclasses(cls) if f"{c}.{attr}" in self.symbols]
 
     def _class_of(self, type_ref: list) -> Optional[Tuple[str, bool]]:
         """(class, exact) for a type reference, following a function's return annotation."""
@@ -230,7 +260,7 @@ class PythonLinker:
         if q and self.symbols[q].symbol_type in FUNCTION_TYPES:
             returns = self.symbols[q].return_type
             q, exact = (self.resolve(returns) if returns else None), False
-        return (q, exact) if q and self._is_class(q) else None
+        return (q, exact) if q and self.is_class(q) else None
 
     def _member(self, type_ref: list, path: List[str]) -> Optional[List[str]]:
         """Methods that `value.a.b.method` can reach, where value has type `type_ref`. None if a type is unknown."""
@@ -240,8 +270,8 @@ class PythonLinker:
                 return None
             cls, exact = owner
             if i == len(path) - 1:
-                method = self._lookup(cls, attr)
-                return ([method] if method else []) + ([] if exact else self._overrides(cls, attr))
+                method = self.lookup(cls, attr)
+                return ([method] if method else []) + ([] if exact else self.overrides(cls, attr))
             type_ref = next((t[attr] for c in self.mro(cls) if attr in (t := self.attr_types.get(c, {}))), None)
             if type_ref is None:
                 return None

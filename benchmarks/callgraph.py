@@ -11,6 +11,9 @@ tool predicts. Only pairs between non-test code of the package are counted.
              methods the interpreter calls without naming them)
   precision  where a function was seen calling something named `f`, share of
              the graph's edges to an `f` that point at a function really called
+  confirmed  share of all the graph's links from functions that ran that really
+             happened. Low by nature (tests don't take every branch), but it
+             drops if the graph starts guessing
   impact     for each file, the files on a call chain that reached it at runtime:
              share that `impact` lists, and how much of the package it lists
 
@@ -175,6 +178,10 @@ def score(name: str, raw: list, repo: Path) -> dict:
         for q in by_name.get(e.metadata.get("raw_call", "").rsplit(".", 1)[-1], ())
     }
 
+    def confirmed(edges: set) -> tuple:
+        ran = {(u, v) for u, v in edges if u in called}
+        return len(ran & truth), len(ran)
+
     def precision(edges: set) -> tuple:
         judged = [(u, v) for u, v in edges if v.rsplit(".", 1)[-1] in called.get(u, {})]
         return sum(v in called[u][v.rsplit(".", 1)[-1]] for u, v in judged), len(judged)
@@ -208,8 +215,8 @@ def score(name: str, raw: list, repo: Path) -> dict:
         "files": len(prod),
         "scan_seconds": round(scan_s, 1),
         "observed_calls": len(truth),
-        "tool": {"hit": len(truth & predicted), "precision": precision(predicted)},
-        "name_match": {"hit": len(truth & baseline), "precision": precision(baseline)},
+        "tool": {"hit": len(truth & predicted), "precision": precision(predicted), "confirmed": confirmed(predicted)},
+        "name_match": {"hit": len(truth & baseline), "precision": precision(baseline), "confirmed": confirmed(baseline)},
         "impact": {"found": found, "expected": expected, "avg_listed": listed / max(n_files, 1)},
         "misses": sorted(truth - predicted),
         "wrong": sorted((u, v, *sorted(called[u][v.rsplit(".", 1)[-1]])[:1]) for u, v in predicted
@@ -250,7 +257,8 @@ def _total(results: list) -> dict:
 
     return {
         **{k: add(k) for k in ("files", "observed_calls", "named_calls", "named_hit")},
-        **{t: {"hit": add(t, "hit"), "precision": (add(t, "precision", 0), add(t, "precision", 1))}
+        **{t: {"hit": add(t, "hit"), "precision": (add(t, "precision", 0), add(t, "precision", 1)),
+               "confirmed": (add(t, "confirmed", 0), add(t, "confirmed", 1))}
            for t in ("tool", "name_match")},
         "impact": {"found": add("impact", "found"), "expected": add("impact", "expected"),
                    "avg_listed": add("impact", "avg_listed") / len(results)},
@@ -261,15 +269,15 @@ def _row(name: str, r: dict) -> str:
     t, b, i = r["tool"], r["name_match"], r["impact"]
     return "| " + " | ".join([
         name, str(r["files"]), str(r["observed_calls"]),
-        pct(t["hit"], r["observed_calls"]), pct(r["named_hit"], r["named_calls"]), pct(*t["precision"]),
+        pct(t["hit"], r["observed_calls"]), pct(r["named_hit"], r["named_calls"]), pct(*t["precision"]), pct(*t["confirmed"]),
         pct(b["hit"], r["observed_calls"]), pct(*b["precision"]),
         pct(i["found"], i["expected"]), f"{i['avg_listed']:.0%}",
     ]) + " |"
 
 
 def report(results: dict) -> str:
-    rows = ["| Package | Files | Observed calls | Recall | Recall, named calls | Precision | Name-match recall | Name-match precision | Impact recall | Files listed |",
-            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
+    rows = ["| Package | Files | Observed calls | Recall | Recall, named calls | Precision | Confirmed | Name-match recall | Name-match precision | Impact recall | Files listed |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
     for title, names in (("Developed on", [n for n in results if n not in HELD_OUT]),
                          ("Held out", [n for n in results if n in HELD_OUT])):
         for name in names:

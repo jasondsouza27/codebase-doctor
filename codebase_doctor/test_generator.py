@@ -19,7 +19,7 @@ import ast
 import hashlib
 import re
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from codebase_doctor.contracts import CallSite, collect_call_sites, direct_dependents, module_name_for
 from codebase_doctor.llm_provider import BaseLLMProvider, LLMError
@@ -37,6 +37,7 @@ These catch renamed/removed symbols and incompatible signature changes. They do
 not check behaviour.
 """
 
+import ast
 import importlib
 import inspect
 import sys
@@ -46,37 +47,83 @@ from pathlib import Path
 import pytest
 
 TARGET_FILE = {target_file!r}
+TARGET_MODULE = {target_module!r}
 REPO_ROOT = Path({repo_root!r})
-for _p in (REPO_ROOT / "src", REPO_ROOT):
-    if _p.is_dir() and str(_p) not in sys.path:
-        sys.path.insert(0, str(_p))
+# Folders inside the repository that its files import from, as if they were run from there.
+IMPORT_ROOTS = [REPO_ROOT, REPO_ROOT / "src", *(REPO_ROOT / p for p in {import_roots!r})]
+sys.path[:0] = [str(REPO_ROOT / "src"), str(REPO_ROOT)]
+sys.path += [str(p) for p in IMPORT_ROOTS[2:]]
 
 
 def _is_local(name):
     top = name.split(".")[0]
-    return any((base / top).exists() or (base / f"{{top}}.py").exists() for base in (REPO_ROOT, REPO_ROOT / "src"))
+    return any((base / top).exists() or (base / f"{{top}}.py").exists() for base in IMPORT_ROOTS)
+
+
+_failed = {{}}  # module -> why it can't be imported, so that a broken import isn't tried once per test
 
 
 def _import(name):
+    if name in _failed:
+        raise _failed[name].with_traceback(None)
     try:
         return importlib.import_module(name)
-    except ModuleNotFoundError as exc:
-        if exc.name and not _is_local(exc.name):
-            pytest.skip(f"dependency not installed: {{exc.name}}")
+    except BaseException as exc:
+        missing = _missing_dependency(exc)
+        if missing:
+            pytest.skip(missing)
+        _failed[name] = exc
         raise
+
+
+def _missing_dependency(exc):
+    """What this machine lacks, if an import error comes down to something outside the repository."""
+    while exc is not None:
+        source = exc.name if isinstance(exc, ImportError) else None
+        if isinstance(exc, AttributeError) and isinstance(getattr(exc, "obj", None), types.ModuleType):
+            source = exc.obj.__name__  # os.fork on Windows
+        if source and not _is_local(source):
+            missing = isinstance(exc, ModuleNotFoundError)
+            return f"dependency not installed: {{source}}" if missing else f"not provided here: {{exc}}"
+        exc = exc.__cause__ or exc.__context__
+    return None
 
 
 def _import_dependent(name):
-    """Import a module that wasn't changed itself, so gaps in the platform or a dependency don't count against it."""
+    """Import a module that uses the target. Only a name it can no longer find counts as broken by the target."""
+    if TARGET_MODULE in _failed:
+        pytest.fail(f"{{TARGET_MODULE}} can't be imported: {{_failed[TARGET_MODULE]}}")
     try:
         _import(name)
-    except (ImportError, AttributeError) as exc:
-        source = exc.name if isinstance(exc, ImportError) else None
-        if isinstance(getattr(exc, "obj", None), types.ModuleType):
-            source = exc.obj.__name__
-        if source and not _is_local(source):
-            pytest.skip(f"needs something {{source}} doesn't provide here: {{exc}}")
+    except (ImportError, AttributeError, NameError, SyntaxError):
         raise
+    except (Exception, SystemExit) as exc:
+        pytest.skip(f"fails on import for another reason: {{type(exc).__name__}}: {{exc}}")
+
+
+def _still_defined(module, name):
+    """True if the source has a `def` or `class` for a missing name: it is defined only under some condition."""
+    try:
+        tree = ast.parse(inspect.getsource(module))
+    except (OSError, TypeError, SyntaxError):
+        return False
+    kinds = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+    return any(isinstance(n, kinds) and n.name == name for n in ast.walk(tree))
+
+
+def _constructor_accepts(cls, n_positional, keywords):
+    """For a class that sets its own __signature__: whether the code that really runs takes the call."""
+    if not any("__signature__" in vars(c) for c in (*type(cls).__mro__, *cls.__mro__)):
+        return False
+    for base in cls.__mro__[:-1]:
+        for name in ("__new__", "__init__"):
+            if name in vars(base):
+                try:
+                    inspect.signature(getattr(base, name)).bind(cls, *[None] * n_positional, **dict.fromkeys(keywords))
+                    return True
+                except (TypeError, ValueError):
+                    return False
+    return False
 
 
 def _check_call(module, owner, name, n_positional, keywords, parameters, named_keywords, where):
@@ -100,6 +147,8 @@ def _check_call(module, owner, name, n_positional, keywords, parameters, named_k
             else:
                 implicit = 1
     except AttributeError as exc:
+        if _still_defined(module, name if owner is None or hasattr(module, owner) else owner):
+            pytest.skip(f"{{where}}: not defined on this platform")
         pytest.fail(f"{{where}}: callee no longer exists ({{exc}})")
     if n_positional is None:
         return
@@ -111,6 +160,8 @@ def _check_call(module, owner, name, n_positional, keywords, parameters, named_k
     try:
         sig.bind(*[None] * (n_positional + implicit), **{{k: None for k in keywords}})
     except TypeError as exc:
+        if isinstance(callee, type) and _constructor_accepts(callee, n_positional, keywords):
+            pytest.skip(f"{{where}}: the class declares signature {{sig}}, but its constructor takes more")
         pytest.fail(f"{{where}}: call no longer matches signature {{sig}}: {{exc}}")
     # The call still fits, but do its positional arguments still mean the same thing?
     positional = (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
@@ -217,7 +268,11 @@ class TestGenerator:
             return None, None
 
         names = _unique([*map(_import_test_name, modules), *(s.test_name for s in sites)])
-        parts = [_HEADER.format(target_file=report.target_file, repo_root=str(self.repo_root))]
+        users = {c.file_path for c in report.affected_components if c.depth == 1}
+        roots = _import_roots(self.repo_root, [report.target_file, *sorted(users)])
+        parts = [_HEADER.format(
+            target_file=report.target_file, target_module=modules[0], repo_root=str(self.repo_root), import_roots=roots,
+        )]
         for name, mod in zip(names, modules):
             importer = "_import" if mod == modules[0] else "_import_dependent"
             parts.append(f"def {name}():\n    {importer}({mod!r})\n")
@@ -284,6 +339,35 @@ class TestGenerator:
 
     def default_output_dir(self) -> Path:
         return self.repo_root / ".codebase_doctor" / "tests"
+
+
+def _import_roots(repo_root: Path, files: Sequence[str]) -> List[str]:
+    """
+    Subfolders that must be on sys.path for `files` to import each other: a
+    project in `service/` whose files say `import db` for `service/db.py`.
+    """
+    found: Set[str] = set()
+    imported: Set[str] = set()
+    for f in files:
+        path = repo_root / f
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8", errors="replace")) if path.suffix in PYTHON_SUFFIXES else None
+        except (OSError, SyntaxError, ValueError):
+            continue
+        names = {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names} if tree else set()
+        names |= {n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and not n.level} if tree else set()
+        folders = [d for d in path.parents if repo_root in d.parents]  # nearest first, repo root excluded
+        imported |= {n.split(".")[0] for n in names}
+        for top in {n.split(".")[0] for n in names}:
+            def has(folder: Path) -> bool:
+                return (folder / f"{top}.py").is_file() or (folder / top / "__init__.py").is_file()
+            if not has(repo_root) and not has(repo_root / "src"):
+                folder = next(filter(has, folders), None)
+                if folder:
+                    found.add(folder.relative_to(repo_root).as_posix())
+    # A package imported by its full name (`from pkg.sub import x`) runs from the repository root, so a
+    # folder inside it that shares its name with a missing dependency is a coincidence.
+    return sorted(f for f in found if f.split("/")[0] not in imported)
 
 
 def _site_touches(site: CallSite, module: str, changed: Sequence[str]) -> bool:

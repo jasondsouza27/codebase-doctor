@@ -39,7 +39,7 @@ def _fingerprint() -> str:
     """Changes whenever the code that produces the index changes."""
     h = hashlib.sha256(str(FORMAT_VERSION).encode())
     here = Path(__file__).parent
-    for name in (*sorted(p.name for p in here.glob("*parser*.py")), "models.py", "index_store.py"):
+    for name in (*sorted(p.name for p in here.glob("*parser*.py")), "python_flow.py", "models.py", "index_store.py"):
         try:
             h.update((here / name).read_bytes())
         except OSError:
