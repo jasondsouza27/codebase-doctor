@@ -63,19 +63,19 @@ class PaymentService:
         db.save_transaction(res.get("gateway_tx_id", "fallback_tx"), tx_record)
         return tx_record
 
-    def convert_currency(self, amount: float, from_curr: str, to_curr: str) -> float:
+    def convert_currency(self, value: float, from_curr: str, to_curr: str) -> float:
         """
         Converts currency using floating point math.
         Risk area: Float precision drift on high volumes.
         """
         if from_curr == to_curr:
-            return amount
+            return value
 
         rate_from = self.exchange_rates.get(from_curr, 1.0)
         rate_to = self.exchange_rates.get(to_curr, 1.0)
 
         # Float arithmetic risk
-        usd_base = amount / rate_from
+        usd_base = value / rate_from
         converted = usd_base * rate_to
         return round(converted, 2)
 
