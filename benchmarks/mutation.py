@@ -442,7 +442,7 @@ def plan(name: str, repo: Path, raw: list, out: Path, seed: int, per_kind: int) 
 
 # ------------------------------------------------------------------- execution
 
-def run_pytest(repo: Path, args: list, xml: Path, timeout: int = 120) -> dict:
+def run_pytest(repo: Path, args: list, xml: Path, timeout: int = 300) -> dict:
     """{test name: failure message, or None if it passed or was skipped}."""
     env = {**os.environ, "PYTHONPATH": str(repo), "PYTHONDONTWRITEBYTECODE": "1", "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}
     xml.unlink(missing_ok=True)

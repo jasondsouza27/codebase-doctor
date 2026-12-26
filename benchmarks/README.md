@@ -80,3 +80,19 @@ Held out (`--only sympy referencing --seed 1`), measured just before `python_flo
   plain "does it still import" test would have caught.
 - **Attribution**: of the call sites reported as broken, the share known to call the changed function. The rest are
   mostly networkx methods that a subclass also defines, where the tool reports the call for each possible class.
+
+## Unmodified code: `python benchmarks/unchanged.py`
+
+Generates tests for every file that another file uses and runs them without changing anything, so any failure is a
+false alarm. Skipped checks need a dependency or platform feature that wasn't available.
+
+| Library | Files | Checks | Skipped | False alarms |
+| --- | ---: | ---: | ---: | ---: |
+| networkx | 285 | 6974 | 468 | 0 |
+| joblib | 40 | 348 | 10 | 0 |
+| jsonschema | 11 | 147 | 12 | 0 |
+| mpmath | 47 | 1306 | 55 | 0 |
+| pyflakes | 5 | 16 | 0 | 0 |
+| referencing | 5 | 46 | 3 | 0 |
+
+sympy is left out here: its core files have hundreds of callers each, which makes the full run very long.

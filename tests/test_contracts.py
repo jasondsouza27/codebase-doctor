@@ -336,7 +336,7 @@ def test_repository_paths_cannot_inject_code(tmp_path):
 
     tree = ast.parse(code)
     imported = {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
-    assert imported == {"importlib", "inspect", "sys", "types", "pytest"}
+    assert imported == {"ast", "importlib", "inspect", "sys", "types", "pytest"}
     strings = {n.value for n in ast.walk(tree) if isinstance(n, ast.Constant)}
     assert {report.target_file, str(generator.repo_root), site.describe()} <= strings
 
@@ -473,3 +473,42 @@ def test_project_in_a_subfolder_is_importable(tmp_path):
     assert failures() == set()
     (repo / "service/pay.py").write_text("from db import connect\n\ndef charge(value): return connect() * value\n", encoding="utf-8")
     assert failures() == {"test_shop_l4_calls_charge"}
+
+
+def test_function_defined_only_on_some_platforms_is_not_reported(tmp_path):
+    lib = "def plain(x): return x\nif False:\n    def special(x): return x\n"
+    repo, path, failures = _generate(tmp_path, {
+        "lib.py": lib,
+        "app.py": "import lib\ndef go():\n    lib.plain(1)\n    lib.special(1)\n",
+    }, "lib.py")
+    assert "calls_special" in path.read_text(encoding="utf-8")
+    assert failures() == set()
+    (repo / "lib.py").write_text("def plain(x): return x\n", encoding="utf-8")
+    assert failures() == {"test_app_l4_calls_special"}
+
+
+def test_folder_named_like_a_missing_dependency_is_not_used_for_it(tmp_path):
+    repo, path, failures = _generate(tmp_path, {
+        "pkg/__init__.py": "",
+        "pkg/core.py": "def run(x): return x\n",
+        "pkg/parse/__init__.py": "",
+        "pkg/parse/notinstalled/__init__.py": "",
+        "pkg/parse/reader.py": "from pkg.core import run\nimport notinstalled\nnotinstalled.Parser\ndef go(): run(1)\n",
+        "pkg/parse/wrapped.py": "from pkg.core import run\ntry:\n    import notinstalled\n"
+                                "except ImportError:\n    raise ImportError('please install it')\ndef go(): run(2)\n",
+    }, "pkg/core.py")
+    assert failures() == set()
+    assert "IMPORT_ROOTS = [REPO_ROOT, REPO_ROOT / \"src\", *(REPO_ROOT / p for p in [])]" in path.read_text(encoding="utf-8")
+
+
+def test_broken_import_is_tried_once(tmp_path):
+    repo, path, failures = _generate(tmp_path, {
+        "lib.py": "def f(x): return x\n",
+        **{f"user{i}.py": "from lib import f\ndef go(): f(1)\n" for i in range(5)},
+    }, "lib.py")
+    assert failures() == set()
+    (repo / "lib.py").write_text(
+        "import pathlib\nlog = pathlib.Path(__file__).with_name('log')\nlog.open('a').write('x')\nraise RuntimeError('broken')\n",
+        encoding="utf-8")
+    assert len(failures()) == 11  # every check says so
+    assert (repo / "log").read_text() == "x"
