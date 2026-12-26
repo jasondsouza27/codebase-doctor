@@ -13,6 +13,7 @@ than guessed.
 
 import io
 import re
+import sys
 import threading
 from collections import defaultdict
 from typing import Dict, Iterable, List, Optional, Set, Tuple
@@ -219,6 +220,8 @@ class PythonLinker:
         s = self.symbols.get(dotted)
         if s is not None and s.symbol_type == SymbolType.MODULE:
             return dotted
+        if dotted.split(".")[0] in sys.stdlib_module_names:
+            return None  # `import random` means Python's, not some pkg/core/random.py
         matches = self.modules_by_suffix.get(dotted, [])
         return matches[0] if len(matches) == 1 else None
 

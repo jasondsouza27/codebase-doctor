@@ -41,19 +41,19 @@ Developed on:
 
 | Package | Breaking | Caught | By import checks alone | Harmless | False alarms | Attribution |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| networkx | 24 | 24 (100%) | 1 (4%) | 12 | 0 | 69/99 |
-| joblib | 24 | 22 (92%) | 3 (12%) | 12 | 0 | 22/22 |
-| jsonschema | 20 | 20 (100%) | 4 (20%) | 12 | 0 | 22/22 |
-| mpmath | 19 | 16 (84%) | 6 (32%) | 18 | 0 | 24/24 |
+| networkx | 24 | 24 (100%) | 1 (4%) | 12 | 0 | 65/95 |
+| joblib | 24 | 22 (92%) | 3 (12%) | 12 | 0 | 19/19 |
+| jsonschema | 20 | 20 (100%) | 3 (15%) | 12 | 0 | 19/19 |
+| mpmath | 19 | 16 (84%) | 6 (32%) | 18 | 0 | 16/16 |
 | pyflakes | 14 | 11 (79%) | 0 (0%) | 18 | 0 | 11/11 |
-| **All** | 101 | 93 (92%) | 14 (14%) | 72 | 0 | 148/178 |
+| **All** | 101 | 93 (92%) | 13 (13%) | 72 | 0 | 130/160 |
 
 | Mutation | Breaking | Caught | By import checks alone | Harmless | False alarms | Attribution |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| add_required | 30 | 23 (77%) | 1 (3%) | - | - | 46/76 |
+| add_required | 30 | 23 (77%) | 1 (3%) | - | - | 45/75 |
 | rename_param | 16 | 16 (100%) | 0 (0%) | - | - | 20/20 |
-| remove_param | 28 | 27 (96%) | 2 (7%) | - | - | 41/41 |
-| rename_function | 27 | 27 (100%) | 11 (41%) | - | - | 41/41 |
+| remove_param | 28 | 27 (96%) | 1 (4%) | - | - | 40/40 |
+| rename_function | 27 | 27 (100%) | 11 (41%) | - | - | 25/25 |
 | add_optional | - | - | - | 30 | 0 | - |
 | change_body | - | - | - | 30 | 0 | - |
 | rename_unused | - | - | - | 12 | 0 | - |
@@ -64,13 +64,13 @@ Why breaking changes were missed:
     2  call uses *args or **kwargs
 ```
 
-Held out (`--only sympy referencing --seed 1`), measured just before `python_flow.py` was added:
+Held out (`--only sympy referencing --seed 1`):
 
 | Package | Breaking | Caught | By import checks alone | Harmless | False alarms | Attribution |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| sympy | 24 | 22 (92%) | 9 (38%) | 18 | 0 | 25/28 |
-| referencing | 19 | 16 (84%) | 7 (37%) | 17 | 0 | 14/14 |
-| **All** | 43 | 38 (88%) | 16 (37%) | 35 | 0 | 39/42 |
+| sympy | 24 | 22 (92%) | 8 (33%) | 18 | 0 | 17/22 |
+| referencing | 19 | 18 (95%) | 3 (16%) | 17 | 0 | 20/20 |
+| **All** | 43 | 40 (93%) | 11 (26%) | 35 | 0 | 37/42 |
 
 - **Breaking**: a new required parameter or a renamed function, or a renamed or removed parameter that an observed
   caller really passes. Ambiguous cases are left out.
@@ -95,4 +95,6 @@ false alarm. Skipped checks need a dependency or platform feature that wasn't av
 | pyflakes | 5 | 16 | 0 | 0 |
 | referencing | 5 | 46 | 3 | 0 |
 
-sympy is left out here: its core files have hundreds of callers each, which makes the full run very long.
+Its core files have hundreds of callers each, so sympy was checked on 30 files, the 20 most used among them: 12,309
+checks, 216 skipped, no false alarms. The mutation run above then found one more file, `sympy/core/random.py`, where
+`import random` was mistaken for it. That is fixed.

@@ -226,3 +226,15 @@ def test_a_variable_that_could_be_anything_is_dropped(graph):
     names = [f"f{i}" for i in range(80)]
     g = graph({"m.py": "\n".join(f"def {n}(): ..." for n in names) + f"\nALL = [{', '.join(names)}]\ndef go(i): ALL[i]()\n"})
     assert calls(g, "m.go") == set()
+
+
+def test_standard_library_is_not_confused_with_a_file_of_the_same_name(graph):
+    g = graph({
+        "pkg/__init__.py": "",
+        "pkg/core/__init__.py": "",
+        "pkg/core/random.py": "class Random: ...\ndef shuffle(xs): ...\n",
+        "pkg/line.py": "import random\n\ndef point():\n    random.shuffle([])\n    return random.Random(1)\n",
+        "pkg/own.py": "from pkg.core.random import shuffle\n\ndef mix(): shuffle([])\n",
+    })
+    assert calls(g, "pkg.line.point") == set()
+    assert calls(g, "pkg.own.mix") == {"pkg.core.random.shuffle"}

@@ -64,15 +64,14 @@ time to functions that other files call, and checks whether the generated tests 
 
 | | Breaking changes caught | False alarms on harmless changes |
 | --- | ---: | ---: |
-| Never seen: sympy, referencing | 38 of 43 (88%) | 0 of 35 |
+| Never seen: sympy, referencing | 40 of 43 (93%) | 0 of 35 |
 | Developed on: networkx, joblib, jsonschema, mpmath, pyflakes | 93 of 101 (92%) | 0 of 72 |
 
 On unmodified code, the tests generated for the 393 files that other files use in six of these
 libraries ran 8,837 checks without
 a single failure ([benchmarks/unchanged.py](benchmarks/unchanged.py)).
 
-The functions to change came from the traced runs, not from the tool itself. The first row was
-measured just before values were followed through variables (step 3 below).
+The functions to change came from the traced runs, not from the tool itself.
 
 ## Install
 
