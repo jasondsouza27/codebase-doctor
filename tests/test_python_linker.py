@@ -142,3 +142,87 @@ def test_property_access_and_callbacks_are_dependencies(graph):
 def test_import_cycle_between_reexports_terminates(graph):
     g = graph({"a.py": "from b import x\n", "b.py": "from a import x\n", "c.py": "import a\n\ndef f(): a.x()\n"})
     assert calls(g, "c.f") == set()
+
+
+@pytest.mark.parametrize("body, expected", [
+    # A dispatch table, read in every usual way.
+    ("TABLE = {'a': on_a, 'b': on_b}\ndef go(k): TABLE[k](1)", {"on_a", "on_b"}),
+    ("TABLE = {'a': on_a, 'b': on_b}\ndef go(k):\n    f = TABLE.get(k)\n    f(1)", {"on_a", "on_b"}),
+    ("HOOKS = [on_a]\nHOOKS.append(on_b)\ndef go():\n    for hook in HOOKS:\n        hook(1)", {"on_a", "on_b"}),
+    # Aliases, defaults, closures and partial application.
+    ("alias = on_a if FLAG else on_b\ndef go(): alias(1)", {"on_a", "on_b"}),
+    ("def go(f=on_a): f(1)", {"on_a"}),
+    ("import functools\ndef go():\n    f = functools.partial(on_a, 1)\n    f()", {"on_a"}),
+    # Passed in by a caller, by position or keyword, and through another function.
+    ("def go(f, x=0): f(1)\ndef main(): go(on_a); go(x=1, f=on_b)", {"on_a", "on_b"}),
+    ("def pick(): return on_a\ndef go():\n    f = pick()\n    f(1)", {"on_a"}),
+    ("def go(f): f(1)\ndef relay(g): go(g)\ndef main(): relay(on_b)", {"on_b"}),
+])
+def test_functions_are_followed_through_variables(graph, body, expected):
+    g = graph({"m.py": "FLAG = 1\ndef on_a(x=0): ...\ndef on_b(x=0): ...\n" + body + "\n"})
+    assert calls(g, "m.go") == {f"m.{name}" for name in expected} | ({"m.pick"} if "pick()" in body else set())
+
+
+def test_objects_are_followed_into_untyped_code(graph):
+    g = graph({
+        "jobs.py": """
+            class Job:
+                def __init__(self, on_done): self.on_done = on_done
+                def run(self): return self.on_done(1)
+
+            class Quiet(Job):
+                def run(self): ...
+        """,
+        "app.py": """
+            from jobs import Job, Quiet
+            import work
+
+            def report(x): ...
+
+            def main():
+                work.start(Job(report))
+
+            def other(): work.start(Quiet(None))
+        """,
+        "work.py": "def start(job):\n    job.run()\n",
+    })
+    assert calls(g, "work.start") == {"jobs.Job.run", "jobs.Quiet.run"}
+    assert calls(g, "jobs.Job.run") == {"app.report"}
+
+
+def test_registering_decorator(graph):
+    g = graph({"m.py": """
+        COMMANDS = {}
+
+        def command(f):
+            COMMANDS[f.__name__] = f
+            return f
+
+        @command
+        def build(): ...
+
+        def main(name): COMMANDS[name]()
+    """})
+    assert calls(g, "m.main") == {"m.build"}
+
+
+def test_changing_a_table_entry_reaches_the_dispatcher(tmp_path):
+    (tmp_path / "rules.py").write_text("def minimum(v, limit): ...\n", encoding="utf-8")
+    (tmp_path / "engine.py").write_text(
+        "import rules\nRULES = {'min': rules.minimum}\n\ndef check(name, v):\n    return RULES[name](v, 3)\n", encoding="utf-8")
+    doctor = CodebaseDoctor(str(tmp_path))
+    doctor.scan()
+    report = doctor.analyze_change("rules.minimum")
+    assert "test_engine_l5_calls_minimum" in report.suggested_tests
+
+    execution, path = doctor.generate_and_run_tests(report, output_dir=tmp_path / "out")
+    assert execution.failed == 0
+    (tmp_path / "rules.py").write_text("def minimum(v, limit, strict): ...\n", encoding="utf-8")
+    failed = {r.test_name for r in doctor.test_runner.run_tests(path).results if not r.passed}
+    assert failed == {"test_engine_l5_calls_minimum"}
+
+
+def test_a_variable_that_could_be_anything_is_dropped(graph):
+    names = [f"f{i}" for i in range(80)]
+    g = graph({"m.py": "\n".join(f"def {n}(): ..." for n in names) + f"\nALL = [{', '.join(names)}]\ndef go(i): ALL[i]()\n"})
+    assert calls(g, "m.go") == set()

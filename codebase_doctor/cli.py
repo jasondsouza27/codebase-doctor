@@ -19,14 +19,38 @@ if sys.platform == "win32":
             stream.reconfigure(encoding="utf-8")
 
 console = Console(highlight=False)
-repo_option = click.option("--repo", "-r", default=".", show_default=True, help="Path to the repository, or a Git URL")
 
 
-def _open(repo: str) -> CodebaseDoctor:
+def repo_options(command):
+    """Adds --repo and --refresh."""
+    command = click.option("--refresh", is_flag=True, help="Update the cached clone first (Git URLs only)")(command)
+    return click.option(
+        "--repo", "-r", default=".", show_default=True,
+        help="Path to the repository, or a Git URL, also of a branch, folder or file (.../tree/main/src)",
+    )(command)
+
+
+run_tests_option = click.option(
+    "--run-tests/--no-tests", default=None,
+    help="Generate and run contract tests (Python). This runs the repository's code, so it is off for Git URLs by default",
+)
+
+
+def _open(repo: str, refresh: bool = False) -> CodebaseDoctor:
     try:
+        if refresh:
+            RepoManager(repo, refresh=True)  # the next line then finds the updated clone in the cache
         return CodebaseDoctor(repo_path=repo, console=console)
     except Exception as exc:
         raise click.ClickException(f"Can't open {repo}: {exc}") from exc
+
+
+def _allowed(run_tests: Optional[bool], doctor: CodebaseDoctor) -> bool:
+    """Testing imports the repository's code: don't do that to someone else's unless asked."""
+    if run_tests is None and doctor.repo_manager.is_cloned:
+        console.print("[dim]Not running this repository's code. Add --run-tests if you trust it.[/dim]")
+        return False
+    return run_tests is not False
 
 
 def _save(path: Optional[str], text: str) -> None:
@@ -44,18 +68,22 @@ def main():
 
 @main.command()
 @click.argument("url")
-@click.option("--target", "-t", default=None, help="Directory to clone into")
+@click.option("--target", "-t", default=None, help="Directory to clone into (default: the cache)")
 def clone(url, target):
     """Clone a Git repository for analysis."""
-    console.print(f"Cloned to {escape(str(RepoManager(root_path=url, clone_dir=target).root_path))}")
+    try:
+        path = RepoManager(url, clone_dir=target).root_path
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
+    console.print(f"Cloned to {escape(str(path))}")
 
 
 @main.command()
-@repo_option
+@repo_options
 @click.option("--incremental", "-i", is_flag=True, help="Re-parse only files that changed since the last scan")
-def scan(repo, incremental):
+def scan(repo, refresh, incremental):
     """Index the repository and print graph statistics."""
-    doctor = _open(repo)
+    doctor = _open(repo, refresh)
     stats = doctor.scan(incremental=incremental)
     if stats["incremental"]:
         console.print(
@@ -93,19 +121,26 @@ def scan(repo, incremental):
 
 
 @main.command()
-@click.argument("target")
-@repo_option
-@click.option("--run-tests/--no-tests", default=True, help="Generate and run contract tests (Python targets)")
+@click.argument("target", required=False)
+@repo_options
+@run_tests_option
 @click.option("--llm-tests", is_flag=True, help="Also ask the configured LLM for behaviour tests")
 @click.option("--export-md", default=None, help="Write a Markdown report here")
 @click.option("--export-html", default=None, help="Write an HTML report here")
-def impact(target, repo, run_tests, llm_tests, export_md, export_html):
-    """Show what depends on TARGET (a file or symbol) and test its call sites."""
-    doctor = _open(repo)
+def impact(target, repo, refresh, run_tests, llm_tests, export_md, export_html):
+    """
+    Show what depends on TARGET (a file or symbol) and test its call sites.
+
+    TARGET can be left out if --repo is the URL of a file (.../blob/main/app.py).
+    """
+    doctor = _open(repo, refresh)
+    target = target or doctor.repo_manager.focus_file
+    if not target:
+        raise click.UsageError("Missing argument 'TARGET'.")
     doctor.scan(incremental=True)
     if not doctor.impact_analyzer.knows(target):
         raise click.ClickException(f"No file or symbol named '{target}' in {doctor.repo_root}")
-    report, execution = doctor.run_full_diagnosis(target, auto_run_tests=run_tests, use_llm_tests=llm_tests)
+    report, execution = doctor.run_full_diagnosis(target, auto_run_tests=_allowed(run_tests, doctor), use_llm_tests=llm_tests)
     if export_md:
         _save(export_md, doctor.reporter.generate_markdown(report, execution))
     if export_html:
@@ -117,20 +152,20 @@ def impact(target, repo, run_tests, llm_tests, export_md, export_html):
 
 @main.command()
 @click.argument("question")
-@repo_option
-def ask(question, repo):
+@repo_options
+def ask(question, repo, refresh):
     """Answer a question from the graph (and an LLM, if one is configured)."""
-    result = _open(repo).ask(question)
+    result = _open(repo, refresh).ask(question)
     console.print(escape(result["answer"]))
     if result["retrieved_nodes"]:
         console.print(f"\n[dim]Based on: {escape(', '.join(result['retrieved_nodes']))}[/dim]")
 
 
 @main.command()
-@repo_option
-def risks(repo):
+@repo_options
+def risks(repo, refresh):
     """Run the static risk checks on every file."""
-    doctor = _open(repo)
+    doctor = _open(repo, refresh)
     found = []
     for path in doctor.repo_manager.get_source_files():
         rel = doctor.repo_manager.get_relative_path(path)
@@ -150,19 +185,20 @@ def risks(repo):
 
 
 @main.command()
-@repo_option
+@repo_options
 @click.option("--base", "-b", default=None, help="Git ref to compare against, e.g. main (default: uncommitted changes)")
-@click.option("--run-tests/--no-tests", default=True, help="Generate and run contract tests")
+@run_tests_option
 @click.option("--whole-files", is_flag=True, help="Treat changed files as fully changed, not just the edited symbols")
 @click.option("--export-pr", default=None, help="Write a pull request comment (Markdown) here")
 @click.option("--export-html", default=None, help="Write an HTML report here")
-def diff(repo, base, run_tests, whole_files, export_pr, export_html):
+def diff(repo, refresh, base, run_tests, whole_files, export_pr, export_html):
     """Show what a Git change can break. Exits 1 if a contract test fails."""
-    doctor = _open(repo)
+    doctor = _open(repo, refresh)
     if not doctor.repo_manager.is_git_repo():
         raise click.ClickException(f"Not a Git repository: {doctor.repo_root}")
     try:
-        report, execution = doctor.analyze_diff(base_ref=base, run_tests=run_tests, whole_files=whole_files)
+        report, execution = doctor.analyze_diff(
+            base_ref=base, run_tests=_allowed(run_tests, doctor), whole_files=whole_files)
     except ValueError as exc:
         raise click.ClickException(str(exc)) from exc
 

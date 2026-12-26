@@ -47,14 +47,15 @@ import pytest
 
 TARGET_FILE = {target_file!r}
 REPO_ROOT = Path({repo_root!r})
-for _p in (REPO_ROOT / "src", REPO_ROOT):
-    if _p.is_dir() and str(_p) not in sys.path:
-        sys.path.insert(0, str(_p))
+# Folders inside the repository that its files import from, as if they were run from there.
+IMPORT_ROOTS = [REPO_ROOT, REPO_ROOT / "src", *(REPO_ROOT / p for p in {import_roots!r})]
+sys.path[:0] = [str(REPO_ROOT / "src"), str(REPO_ROOT)]
+sys.path += [str(p) for p in IMPORT_ROOTS[2:]]
 
 
 def _is_local(name):
     top = name.split(".")[0]
-    return any((base / top).exists() or (base / f"{{top}}.py").exists() for base in (REPO_ROOT, REPO_ROOT / "src"))
+    return any((base / top).exists() or (base / f"{{top}}.py").exists() for base in IMPORT_ROOTS)
 
 
 def _import(name):
@@ -217,7 +218,9 @@ class TestGenerator:
             return None, None
 
         names = _unique([*map(_import_test_name, modules), *(s.test_name for s in sites)])
-        parts = [_HEADER.format(target_file=report.target_file, repo_root=str(self.repo_root))]
+        users = {c.file_path for c in report.affected_components if c.depth == 1}
+        roots = _import_roots(self.repo_root, [report.target_file, *sorted(users)])
+        parts = [_HEADER.format(target_file=report.target_file, repo_root=str(self.repo_root), import_roots=roots)]
         for name, mod in zip(names, modules):
             importer = "_import" if mod == modules[0] else "_import_dependent"
             parts.append(f"def {name}():\n    {importer}({mod!r})\n")
@@ -284,6 +287,31 @@ class TestGenerator:
 
     def default_output_dir(self) -> Path:
         return self.repo_root / ".codebase_doctor" / "tests"
+
+
+def _import_roots(repo_root: Path, files: Sequence[str]) -> List[str]:
+    """
+    Subfolders that must be on sys.path for `files` to import each other: a
+    project in `service/` whose files say `import db` for `service/db.py`.
+    """
+    found: Dict[str, None] = {}
+    for f in files:
+        path = repo_root / f
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8", errors="replace")) if path.suffix in PYTHON_SUFFIXES else None
+        except (OSError, SyntaxError, ValueError):
+            continue
+        names = {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names} if tree else set()
+        names |= {n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and not n.level} if tree else set()
+        folders = [d for d in path.parents if repo_root in d.parents]  # nearest first, repo root excluded
+        for top in {n.split(".")[0] for n in names}:
+            def has(folder: Path) -> bool:
+                return (folder / f"{top}.py").is_file() or (folder / top / "__init__.py").is_file()
+            if not has(repo_root) and not has(repo_root / "src"):
+                folder = next(filter(has, folders), None)
+                if folder:
+                    found[folder.relative_to(repo_root).as_posix()] = None
+    return sorted(found)
 
 
 def _site_touches(site: CallSite, module: str, changed: Sequence[str]) -> bool:

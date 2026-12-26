@@ -460,3 +460,16 @@ def test_rag_uses_llm_with_graph_context():
     assert res["answer"] == "model answer"
     assert res["used_llm"] is True
     assert "Direct callers:" in llm.prompts[0] and "process_payment" in llm.prompts[0]
+
+
+def test_project_in_a_subfolder_is_importable(tmp_path):
+    # service/ is run from its own folder, so its files import each other without a prefix.
+    repo, path, failures = _generate(tmp_path, {
+        "service/__init__.py": "",
+        "service/db.py": "def connect(): return 1\n",
+        "service/pay.py": "from db import connect\n\ndef charge(amount): return connect() * amount\n",
+        "service/shop.py": "from pay import charge\n\ndef buy():\n    return charge(amount=3)\n",
+    }, "service/pay.py")
+    assert failures() == set()
+    (repo / "service/pay.py").write_text("from db import connect\n\ndef charge(value): return connect() * value\n", encoding="utf-8")
+    assert failures() == {"test_shop_l4_calls_charge"}

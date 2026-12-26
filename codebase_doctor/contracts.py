@@ -207,11 +207,7 @@ class _ContractFinder:
             module, _, name = edge.target.rpartition(".")
             if module and self.linker.resolve(module) == self.api.module:
                 yield name, False, True
-        certain = set(targets)
-        if edge.metadata.get("kind") == "member":
-            certain = set((self.linker._member(edge.metadata["recv"], edge.metadata["path"]) or [])[:1])
-        elif edge.metadata.get("kind") == "unknown":
-            certain = set()
+        certain = set(self.linker.certain_targets(edge)[:1])  # its overrides are only possible
         for q in targets:
             unbound, known = False, q in certain
             if symbols[q].symbol_type != SymbolType.CLASS:
