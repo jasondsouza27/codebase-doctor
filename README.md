@@ -9,6 +9,8 @@ from the code you changed, and shows what depends on it. For Python it also
 writes tests that replay every call it found against the new signature, so a
 renamed parameter fails in the pull request instead of in production.
 
+**[See it catch a break in a real pull request](https://github.com/jasondsouza27/codebase-doctor/pull/2)**
+
 ![Impact of changing payment_service.py](docs/dashboard.png)
 
 ## Example
@@ -45,26 +47,32 @@ numbers are the two it had never seen (sympy and referencing):
 
 | | Observed calls | Calls by name found | Links that are correct | Same, matching by name only |
 | --- | ---: | ---: | ---: | ---: |
-| Never seen: sympy, referencing | 13,976 | 55% | 64% | 7% |
-| Developed on: networkx, joblib, jsonschema, mpmath, pyflakes | 5,838 | 68% | 86% | 63% |
+| Never seen: sympy, referencing | 13,976 | 60% | 64% | 7% |
+| Developed on: networkx, joblib, jsonschema, mpmath, pyflakes | 5,838 | 82% | 86% | 62% |
 
 - "Calls by name" leaves out operators, `len()`, iteration and other methods Python calls
-  implicitly. Counting those too, recall is 37% and 50%.
+  implicitly. Counting those too, recall is 40% and 62%.
 - "Matching by name only" links a call to every function with that name, like a text search.
 - "Correct" is strict: when a call may reach several overrides, those the tests didn't happen to
   run count as wrong.
 
 Per package results are in [benchmarks/README.md](benchmarks/README.md). A full scan of sympy (1,532 files,
-750,000 lines) took about 90 seconds on a laptop with other work running; later scans re-parse only changed files.
+750,000 lines) took about 2.5 minutes on a busy laptop; later scans re-parse only changed files.
 
 **Generated tests.** [benchmarks/mutation.py](benchmarks/mutation.py) makes one signature change at a
 time to functions that other files call, and checks whether the generated tests notice.
 
-Across networkx, joblib, jsonschema, mpmath and pyflakes they caught **81 of 101 breaking
-changes** (80%) and raised **no false alarms on 72 harmless ones**. Renamed functions were always
-caught (27 of 27) and new required parameters least often (14 of 30), because many of those functions
-are only called through tables or variables. Target functions came from the traced runs, not from the tool
-itself, but these are the packages it was developed on, so expect somewhat less elsewhere.
+| | Breaking changes caught | False alarms on harmless changes |
+| --- | ---: | ---: |
+| Never seen: sympy, referencing | 38 of 43 (88%) | 0 of 35 |
+| Developed on: networkx, joblib, jsonschema, mpmath, pyflakes | 93 of 101 (92%) | 0 of 72 |
+
+On unmodified code, the tests generated for the 393 files that other files use in six of these
+libraries ran 8,837 checks without
+a single failure ([benchmarks/unchanged.py](benchmarks/unchanged.py)).
+
+The functions to change came from the traced runs, not from the tool itself. The first row was
+measured just before values were followed through variables (step 3 below).
 
 ## Install
 
@@ -87,12 +95,16 @@ codebase-doctor scan --repo https://github.com/owner/name    # graph statistics
 streamlit run app.py                                         # dashboard
 ```
 
-`impact` and `diff` import the analysed project to run the generated tests. Use
-`--no-tests` on code you don't trust.
+`--repo` also takes branch, folder and file links from GitHub, GitLab and Bitbucket. Clones are
+shallow and reused; `--refresh` updates them.
+
+`impact` and `diff` import the analysed project to run the generated tests. For your own code
+that's the default; for a repository opened by URL it needs `--run-tests`.
 
 **In CI:** [impact-comment.yml](.github/workflows/impact-comment.yml) runs `diff` on each pull request and
 keeps one comment up to date with the affected files, the broken call sites and
-what to check. The job that runs the pull request's code has a read-only token.
+what to check. The job that runs the pull request's code has a
+read-only token.
 
 ## How it works
 
@@ -107,15 +119,18 @@ source files ──> parsers ──> linker ──> graph ──> impact ──>
    shell and config files. Results are cached by content hash, so later runs only
    re-parse files that changed.
 2. **Link** ([python_linker.py](codebase_doctor/python_linker.py)). Resolves what one file can't: names
-   re-exported by a package, inherited methods, `super()`, attributes and variables holding
-   instances, and overrides (a call to `Shape.area` may run `Square.area`). If the type of `x` is
-   unknown, `x.save()` is linked only when a single class hierarchy defines `save`.
-   Otherwise it is left out, not guessed.
-3. **Find the impact.** A diff is mapped to the functions whose lines changed. A
+   re-exported by a package, inherited methods, `super()`, and overrides (a call to
+   `Shape.area` may run `Square.area`).
+3. **Follow values** ([python_flow.py](codebase_doctor/python_flow.py)). `HANDLERS[kind](event)` doesn't name what
+   it calls. Assignments, arguments, returns and stores are combined for the whole repository to
+   work out which functions and objects can reach each variable, through dispatch tables,
+   callbacks, decorators and untyped parameters. If almost anything could reach it, the call is
+   left out, not guessed.
+4. **Find the impact.** A diff is mapped to the functions whose lines changed. A
    breadth-first search then runs backwards over calls, inheritance and references.
    Imports count for one step only: importing a file that imports the change isn't
    a dependency on it.
-4. **Check.** For each call into the changed code, a generated pytest test binds the recorded
+5. **Check.** For each call into the changed code, a generated pytest test binds the recorded
    arguments to the current signature with `inspect.Signature.bind`.
 
 **Ask** picks the symbols a question is about and collects their callers, callees, source
@@ -124,9 +139,8 @@ model. Without one you get the facts directly.
 
 ## Limits
 
-- Static analysis can't see calls made through `getattr`, dispatch tables or
-  callbacks passed around as values. That's most of the missing recall above, so treat
-  the list as "at least these".
+- Static analysis misses calls it can't follow: `getattr` with a computed name, methods attached at
+  runtime, `exec`, and variables that nearly anything can reach. Treat the list as "at least these".
 - Contract tests catch signature changes, not changes in behaviour. `--llm-tests`
   asks an LLM for behaviour tests, which need review.
 - Test generation is Python only. JavaScript resolution doesn't track the types of
